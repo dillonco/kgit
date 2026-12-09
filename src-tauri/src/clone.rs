@@ -54,25 +54,96 @@ pub fn clone_repository(
     request: CloneRequest,
     on_progress: Channel<CloneProgress>,
 ) -> Result<RepositoryState, String> {
-    let cancel = Arc::new(AtomicBool::new(false));
-    *state
-        .clone_cancel
-        .lock()
-        .map_err(|_| "clone state lock is poisoned".to_string())? = Some(cancel.clone());
-
+    // Held until the clone has finished, so the slot is released on every
+    // path out, a panic included.
+    let (guard, cancel) = CloneGuard::acquire(&state.clone_cancel)?;
     let result = run_clone(&request, &cancel, |progress| {
         on_progress.send(progress).ok();
     });
-
-    if let Ok(mut slot) = state.clone_cancel.lock() {
-        *slot = None;
-    }
+    drop(guard);
     let target = result?;
-    *state
-        .repo_root
-        .lock()
-        .map_err(|_| "repository state lock is poisoned".to_string())? = discover_repo_root(&target)?;
-    get_repository_state(state)
+    let root = discover_repo_root(&target)?;
+    open_root(&state, root)
+}
+
+/// Owns the clone slot for the duration of one clone: only one clone runs at
+/// a time, and the slot is cleared however the clone ends.
+struct CloneGuard<'a> {
+    slot: &'a Mutex<Option<Arc<AtomicBool>>>,
+}
+
+impl<'a> CloneGuard<'a> {
+    /// Err("A clone is already running.") when the slot is taken.
+    fn acquire(slot: &'a Mutex<Option<Arc<AtomicBool>>>) -> Result<(Self, Arc<AtomicBool>), String> {
+        let mut current = slot.lock().map_err(|_| "clone state lock is poisoned".to_string())?;
+        if current.is_some() {
+            return Err(ALREADY_RUNNING.to_string());
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        *current = Some(cancel.clone());
+        Ok((CloneGuard { slot }, cancel))
+    }
+}
+
+impl Drop for CloneGuard<'_> {
+    fn drop(&mut self) {
+        // A poisoned lock still holds our flag; clear it anyway.
+        let mut current = self.slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *current = None;
+    }
+}
+
+const ALREADY_RUNNING: &str = "A clone is already running.";
+
+/// How one `git clone` process ended.
+#[derive(Debug, PartialEq, Eq)]
+enum CloneOutcome {
+    Done(PathBuf),
+    Cancelled,
+    Failed(String),
+}
+
+/// Where a requested cancel has got to: TERM first, KILL if git is still
+/// running three seconds later.
+enum CancelPhase {
+    Running,
+    TermSent(Instant),
+    KillSent,
+}
+
+/// A clone that exited successfully is complete and is kept even if a cancel
+/// arrived meanwhile; otherwise a requested cancel wins over git's own failure.
+fn outcome(success: bool, cancel_requested: bool, target: PathBuf, failure: impl FnOnce() -> String) -> CloneOutcome {
+    if success {
+        CloneOutcome::Done(target)
+    } else if cancel_requested {
+        CloneOutcome::Cancelled
+    } else {
+        CloneOutcome::Failed(failure())
+    }
+}
+
+/// Whether git got as far as creating anything at the destination. When it
+/// refused to start because the folder was occupied (by something that
+/// appeared after our own check), what is there is not ours to remove.
+///
+/// Only git's own refusal line counts: the same phrase quoted in a
+/// `remote:` sideband line or a submodule message must not stop the cleanup
+/// of a partial checkout. The quoted path is not compared, since git may
+/// spell it differently from the target we passed.
+fn clone_created_destination(transcript: &[String]) -> bool {
+    !transcript.iter().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("fatal: destination path '") && line.contains("already exists and is not an empty directory")
+    })
+}
+
+/// Removes what a failed or cancelled clone left behind, unless git refused
+/// the destination before writing anything.
+fn clean_up_failed_clone(target: &Path, before: &CloneTarget, transcript: &[String]) {
+    if clone_created_destination(transcript) {
+        remove_partial_clone(target, before);
+    }
 }
 
 #[tauri::command(async)]
@@ -194,8 +265,7 @@ pub(crate) fn run_clone(
 
     let mut transcript: Vec<String> = Vec::new();
     let mut last_sent: Option<CloneProgress> = None;
-    let mut cancelled = false;
-    let mut term_sent_at: Option<Instant> = None;
+    let mut phase = CancelPhase::Running;
     let status = loop {
         for line in rx.try_iter() {
             if let Some(progress) = parse_progress(&line) {
@@ -206,42 +276,61 @@ pub(crate) fn run_clone(
             }
             transcript.push(line);
         }
-        if cancel.load(Ordering::SeqCst) && !cancelled {
-            cancelled = true;
-            term_sent_at = Some(Instant::now());
-            // SIGTERM lets git run its own cleanup of the half-written checkout.
-            signal_group(&child, "-TERM");
-        }
-        if let Some(sent) = term_sent_at {
-            if sent.elapsed() > Duration::from_secs(3) {
-                signal_group(&child, "-KILL");
-                child.kill().ok();
-                term_sent_at = None;
-            }
-        }
+        // Exit status first: a clone that finished before the cancel was
+        // seen is complete and must not be signalled or deleted.
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(err) => return Err(err.to_string()),
+            Ok(None) => {}
+            Err(err) => {
+                signal_group(&child, "-KILL");
+                child.kill().ok();
+                child.wait().ok();
+                reader.join().ok();
+                transcript.extend(rx.try_iter());
+                clean_up_failed_clone(&target, &before, &transcript);
+                return Err(err.to_string());
+            }
         }
+        phase = match phase {
+            CancelPhase::Running if cancel.load(Ordering::SeqCst) => {
+                // SIGTERM lets git run its own cleanup of the half-written checkout.
+                signal_group(&child, "-TERM");
+                CancelPhase::TermSent(Instant::now())
+            }
+            CancelPhase::TermSent(sent) if sent.elapsed() > Duration::from_secs(3) => {
+                signal_group(&child, "-KILL");
+                child.kill().ok();
+                CancelPhase::KillSent
+            }
+            unchanged => unchanged,
+        };
+        std::thread::sleep(Duration::from_millis(50));
     };
     reader.join().ok();
     transcript.extend(rx.try_iter());
 
-    if cancelled || !status.success() {
-        remove_partial_clone(&target, &before);
-        if cancelled {
-            return Err(CANCELLED.to_string());
+    let cancel_requested = !matches!(phase, CancelPhase::Running) || cancel.load(Ordering::SeqCst);
+    let result = outcome(status.success(), cancel_requested, target.clone(), || {
+        clone_failure_message(&transcript, status.code())
+    });
+    match result {
+        CloneOutcome::Done(target) => {
+            if let Some(upstream) = upstream {
+                // Best effort: a missing upstream remote should not fail a clone
+                // that has already succeeded.
+                run_git(&target, &["remote", "add", "upstream", "--", upstream]);
+            }
+            Ok(target)
         }
-        return Err(clone_failure_message(&transcript, status.code()));
+        CloneOutcome::Cancelled => {
+            clean_up_failed_clone(&target, &before, &transcript);
+            Err(CANCELLED.to_string())
+        }
+        CloneOutcome::Failed(message) => {
+            clean_up_failed_clone(&target, &before, &transcript);
+            Err(message)
+        }
     }
-
-    if let Some(upstream) = upstream {
-        // Best effort: a missing upstream remote should not fail a clone
-        // that has already succeeded.
-        run_git(&target, &["remote", "add", "upstream", "--", upstream]);
-    }
-    Ok(target)
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, Default)]
@@ -667,6 +756,105 @@ mod tests {
         let err = run_clone(&request("/definitely/not/a/repo", &target), &cancel, |_| {}).unwrap_err();
         assert!(!err.is_empty());
         assert!(!target.exists());
+    }
+
+    #[test]
+    fn a_second_clone_is_rejected_while_one_runs() {
+        let slot = Mutex::new(None);
+        let (first, flag) = CloneGuard::acquire(&slot).unwrap();
+        assert!(slot.lock().unwrap().as_ref().is_some_and(|held| Arc::ptr_eq(held, &flag)));
+        let second = CloneGuard::acquire(&slot);
+        assert_eq!(second.err().as_deref(), Some("A clone is already running."));
+        // The first clone's flag is untouched by the refused second one.
+        assert!(slot.lock().unwrap().as_ref().is_some_and(|held| Arc::ptr_eq(held, &flag)));
+        drop(first);
+    }
+
+    #[test]
+    fn the_slot_is_released_when_the_guard_drops() {
+        let slot = Mutex::new(None);
+        {
+            let (_guard, _flag) = CloneGuard::acquire(&slot).unwrap();
+            assert!(slot.lock().unwrap().is_some());
+        }
+        assert!(slot.lock().unwrap().is_none());
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let (_guard, _flag) = CloneGuard::acquire(&slot).unwrap();
+            panic!("clone blew up");
+        }));
+        assert!(panicked.is_err());
+        let held = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_some();
+        assert!(!held, "a panicking clone must not leave the slot taken");
+        assert!(CloneGuard::acquire(&slot).is_ok());
+    }
+
+    #[test]
+    fn a_refused_destination_is_not_deleted() {
+        // Empty when the clone dialog checked it, then filled by someone else
+        // before git started: git refuses, and the files are not ours.
+        let target = scratch("refused");
+        let before = inspect_target(&target);
+        assert!(!before.exists);
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("theirs.txt"), "not ours").unwrap();
+        let transcript = vec![format!(
+            "fatal: destination path '{}' already exists and is not an empty directory.",
+            target.display()
+        )];
+        clean_up_failed_clone(&target, &before, &transcript);
+        assert!(target.join("theirs.txt").exists());
+
+        // Any other failure removes what the clone created.
+        clean_up_failed_clone(&target, &before, &["fatal: early EOF".to_string()]);
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn only_gits_own_destination_refusal_skips_the_cleanup() {
+        let refusal = "fatal: destination path 'my repo' already exists and is not an empty directory.";
+        assert!(!clone_created_destination(&[refusal.to_string()]));
+        // The quoted path's exact spelling does not matter.
+        assert!(!clone_created_destination(&[
+            "fatal: destination path '/Users/me/Some Dir/x' already exists and is not an empty directory.".to_string()
+        ]));
+
+        let remote = "remote: fatal: destination path 'x' already exists and is not an empty directory.";
+        assert!(clone_created_destination(&[remote.to_string()]));
+        let submodule =
+            "error: submodule 'vendor/lib': destination path 'vendor/lib' already exists and is not an empty directory";
+        assert!(clone_created_destination(&[submodule.to_string()]));
+        assert!(clone_created_destination(&["fatal: early EOF".to_string()]));
+    }
+
+    #[test]
+    fn a_sideband_or_submodule_mention_of_the_refusal_still_cleans_up() {
+        let target = scratch("sideband");
+        let before = inspect_target(&target);
+        assert!(!before.exists);
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("partial.txt"), "half a checkout").unwrap();
+        let transcript = vec![
+            "Cloning into 'sideband'...".to_string(),
+            "remote: destination path 'x' already exists and is not an empty directory".to_string(),
+            "fatal: clone of 'https://example.invalid/lib.git' into submodule path 'lib' failed".to_string(),
+            "error: submodule 'lib': destination path 'lib' already exists and is not an empty directory".to_string(),
+        ];
+        clean_up_failed_clone(&target, &before, &transcript);
+        assert!(!target.exists(), "a partial checkout must be removed");
+    }
+
+    #[test]
+    fn cancel_after_success_keeps_the_clone() {
+        let target = PathBuf::from("/repos/done");
+        let failure = || "failed".to_string();
+        assert_eq!(outcome(true, true, target.clone(), failure), CloneOutcome::Done(target.clone()));
+        assert_eq!(outcome(true, false, target.clone(), failure), CloneOutcome::Done(target.clone()));
+        assert_eq!(outcome(false, true, target.clone(), failure), CloneOutcome::Cancelled);
+        assert_eq!(
+            outcome(false, false, target, failure),
+            CloneOutcome::Failed("failed".to_string())
+        );
     }
 
     #[test]

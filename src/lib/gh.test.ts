@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  classifyTarget,
+  destinationBlocksClone,
+  destinationFor,
+  effectiveOwner,
   filterRepos,
+  ghAvailability,
   githubCloneUrl,
   githubRepoRef,
   groupByOwner,
@@ -8,10 +13,15 @@ import {
   joinPath,
   languageColor,
   normalizeRemote,
+  pickerReduce,
   resolveCloneUrl,
   sameRemote,
+  sourceKey,
   splitPath,
   suggestClonePath,
+  visibleRepos,
+  type Destination,
+  type Picker,
 } from "./cloneUtils";
 import type { CloneProgress, CloneTarget, GhRepo, GhStatus, RemoteBranches } from "./types";
 
@@ -238,4 +248,211 @@ describe("demo backend: clone", () => {
       vi.useRealTimers();
     }
   });
+});
+
+describe("cloneUtils.classifyTarget", () => {
+  const url = "https://github.com/o/r.git";
+  const target = (extra: Partial<CloneTarget>): CloneTarget => ({
+    path: "/Users/me/dev/r",
+    exists: true,
+    isDir: true,
+    isEmpty: false,
+    isRepo: false,
+    originUrl: null,
+    ...extra,
+  });
+
+  it("a missing folder is free", () => {
+    expect(classifyTarget(target({ exists: false, isDir: false }), "/dev/r", url)).toEqual({ kind: "free", path: "/dev/r" });
+  });
+
+  it("an empty folder is free", () => {
+    expect(classifyTarget(target({ isEmpty: true }), "/dev/r", url).kind).toBe("free");
+  });
+
+  it("a checkout of the same repository is sameRepo", () => {
+    expect(classifyTarget(target({ isRepo: true, originUrl: "git@github.com:o/r.git" }), "/dev/r", url)).toEqual({
+      kind: "sameRepo",
+      path: "/dev/r",
+      resolvedPath: "/Users/me/dev/r",
+    });
+  });
+
+  it("a checkout of another repository is otherRepo", () => {
+    expect(classifyTarget(target({ isRepo: true, originUrl: "https://github.com/o/other" }), "/dev/r", url).kind).toBe(
+      "otherRepo",
+    );
+  });
+
+  it("a non-empty folder or a file is occupied", () => {
+    expect(classifyTarget(target({}), "/dev/r", url).kind).toBe("occupied");
+    expect(classifyTarget(target({ isDir: false }), "/dev/r", url).kind).toBe("occupied");
+  });
+
+  it("a failed check is unknown, a pending one is checking, no path is none", () => {
+    expect(destinationFor("/dev/r", { path: "/dev/r", result: { status: "error", error: "denied" } }, url)).toEqual({
+      kind: "unknown",
+      path: "/dev/r",
+    });
+    expect(destinationFor("/dev/r", { path: "/dev/r", result: { status: "loading" } }, url).kind).toBe("checking");
+    // A result for the previous path never describes the new one.
+    expect(destinationFor("/dev/s", { path: "/dev/r", result: { status: "ready", data: target({}) } }, url).kind).toBe(
+      "checking",
+    );
+    expect(destinationFor("", { path: "", result: { status: "idle" } }, url)).toEqual({ kind: "none" });
+  });
+
+  it("~ paths open by their resolved path", () => {
+    const destination = classifyTarget(
+      target({ path: "/Users/me/dev/r", isRepo: true, originUrl: "https://github.com/o/r" }),
+      "~/dev/r",
+      url,
+    );
+    expect(destination).toEqual({ kind: "sameRepo", path: "~/dev/r", resolvedPath: "/Users/me/dev/r" });
+  });
+
+  it("checking blocks cloning, unknown does not", () => {
+    const blocks = (destination: Destination) => destinationBlocksClone(destination);
+    expect(blocks({ kind: "checking", path: "/a" })).toBe(true);
+    expect(blocks({ kind: "otherRepo", path: "/a" })).toBe(true);
+    expect(blocks({ kind: "occupied", path: "/a" })).toBe(true);
+    expect(blocks({ kind: "unknown", path: "/a" })).toBe(false);
+    expect(blocks({ kind: "free", path: "/a" })).toBe(false);
+    expect(blocks({ kind: "none" })).toBe(false);
+  });
+});
+
+describe("cloneUtils.ghAvailability", () => {
+  const base: GhStatus = { installed: true, authenticated: true, login: "me", host: "github.com", protocol: "https" };
+
+  it("reads installed, signed in, and the message", () => {
+    expect(ghAvailability(base)).toEqual({ kind: "ready", status: base });
+    expect(ghAvailability({ ...base, installed: false, authenticated: false, message: "no gh" })).toEqual({
+      kind: "notInstalled",
+      message: "no gh",
+    });
+    expect(ghAvailability({ ...base, authenticated: false })).toEqual({ kind: "notSignedIn", message: "" });
+  });
+});
+
+describe("cloneUtils.effectiveOwner", () => {
+  const owners = [{ owner: "me" }, { owner: "org" }];
+
+  it("keeps an owner that is still listed", () => {
+    expect(effectiveOwner("org", owners)).toBe("org");
+  });
+
+  it("falls back to all owners when a refresh dropped the owner", () => {
+    expect(effectiveOwner("gone", owners)).toBe("");
+    expect(effectiveOwner("org", [])).toBe("");
+  });
+
+  it("all owners stays all owners", () => {
+    expect(effectiveOwner("", owners)).toBe("");
+  });
+
+  it("filters by the effective owner, so a dropped owner still lists every repository", () => {
+    const repos = [
+      { owner: "me", name: "a", nameWithOwner: "me/a" },
+      { owner: "org", name: "b", nameWithOwner: "org/b" },
+    ] as GhRepo[];
+    const listed = groupByOwner(repos, "me").map((group) => ({ owner: group.owner }));
+    const keys = visibleRepos(repos, "me", effectiveOwner("gone", listed), "").map((repo) => repo.nameWithOwner);
+    expect(keys).toEqual(["me/a", "org/b"]);
+  });
+});
+
+describe("cloneUtils.pickerReduce", () => {
+  const repo = (nameWithOwner: string): GhRepo => ({
+    name: nameWithOwner.split("/")[1],
+    nameWithOwner,
+    owner: nameWithOwner.split("/")[0],
+    isPrivate: false,
+    isFork: false,
+    isArchived: false,
+    url: `https://github.com/${nameWithOwner}`,
+    sshUrl: `git@github.com:${nameWithOwner}.git`,
+  });
+  const repos = [repo("me/alpha"), repo("me/beta"), repo("me/gamma"), repo("org/beta-tools")];
+  const keysFor = (list: GhRepo[], owner: string, query: string) =>
+    visibleRepos(list, "me", owner, query).map((entry) => entry.nameWithOwner);
+  const open = (query: string, selectedKey: string | null, list = repos) =>
+    pickerReduce({ open: false }, { type: "opened", query, owner: "", selectedKey }, keysFor(list, "", query));
+
+  it("type-to-search starts on the first match", () => {
+    const picker = open("beta", "me/gamma");
+    expect(picker).toEqual({ open: true, query: "beta", owner: "", activeKey: "me/beta" });
+  });
+
+  it("opening without typing starts on the selected repository", () => {
+    expect(open("", "me/gamma")).toMatchObject({ activeKey: "me/gamma" });
+    expect(open("", "gone/repo")).toMatchObject({ activeKey: "me/alpha" });
+  });
+
+  it("the cursor follows its repo when the list refreshes", () => {
+    const picker = open("", "me/beta");
+    // A refresh puts a new repository at the top.
+    const refreshed = [repo("me/new"), ...repos];
+    const next = pickerReduce(picker, { type: "listChanged" }, keysFor(refreshed, "", ""));
+    expect(next).toBe(picker);
+    expect((next as Extract<Picker, { open: true }>).activeKey).toBe("me/beta");
+  });
+
+  it("the cursor falls back to the first row when its repo is filtered out", () => {
+    const picker = open("", "me/gamma");
+    const next = pickerReduce(picker, { type: "listChanged" }, keysFor(repos, "org", ""));
+    expect(next).toMatchObject({ activeKey: "org/beta-tools" });
+    expect(pickerReduce(picker, { type: "listChanged" }, [])).toMatchObject({ activeKey: null });
+  });
+
+  it("moving clamps at both ends", () => {
+    const keys = keysFor(repos, "", "");
+    let picker = open("", null);
+    picker = pickerReduce(picker, { type: "moved", delta: -1 }, keys);
+    expect(picker).toMatchObject({ activeKey: keys[0] });
+    picker = pickerReduce(picker, { type: "moved", delta: 8 }, keys);
+    expect(picker).toMatchObject({ activeKey: keys[keys.length - 1] });
+    picker = pickerReduce(picker, { type: "moved", delta: 1 }, keys);
+    expect(picker).toMatchObject({ activeKey: keys[keys.length - 1] });
+    picker = pickerReduce(picker, { type: "moved", delta: -2 }, keys);
+    expect(picker).toMatchObject({ activeKey: keys[keys.length - 3] });
+  });
+
+  it("typing and choosing an owner restart at the first row; closing forgets the cursor", () => {
+    let picker = open("", "me/gamma");
+    picker = pickerReduce(picker, { type: "queryChanged", query: "a" }, keysFor(repos, "", "a"));
+    expect(picker).toMatchObject({ query: "a", activeKey: "me/alpha" });
+    picker = pickerReduce(picker, { type: "ownerChanged", owner: "org" }, keysFor(repos, "org", "a"));
+    expect(picker).toMatchObject({ owner: "org", activeKey: "org/beta-tools" });
+    picker = pickerReduce(picker, { type: "hovered", key: "me/alpha" }, keysFor(repos, "org", "a"));
+    expect(picker).toMatchObject({ activeKey: "org/beta-tools" });
+    expect(pickerReduce(picker, { type: "closed" }, [])).toEqual({ open: false });
+  });
+});
+
+describe("cloneUtils.sourceKey", () => {
+  it("the same repo over https and ssh is one source", () => {
+    expect(sourceKey("url", null, "https://github.com/o/r.git")).toBe(sourceKey("url", null, "git@github.com:o/r.git"));
+    const picked = repo("o/r");
+    expect(sourceKey("github", picked, picked.url)).toBe(sourceKey("github", picked, picked.sshUrl));
+  });
+
+  it("different repositories and an empty source differ", () => {
+    expect(sourceKey("url", null, "https://github.com/o/r")).not.toBe(sourceKey("url", null, "https://github.com/o/s"));
+    expect(sourceKey("url", null, "  ")).toBe("");
+    expect(sourceKey("github", null, "")).toBe("");
+  });
+
+  function repo(nameWithOwner: string): GhRepo {
+    return {
+      name: nameWithOwner.split("/")[1],
+      nameWithOwner,
+      owner: nameWithOwner.split("/")[0],
+      isPrivate: false,
+      isFork: false,
+      isArchived: false,
+      url: `https://github.com/${nameWithOwner}`,
+      sshUrl: `git@github.com:${nameWithOwner}.git`,
+    };
+  }
 });

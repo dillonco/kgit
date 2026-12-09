@@ -63,10 +63,29 @@
   import { avatarUrl, coAuthorsOf } from "./lib/avatar";
   import { hoverExpand } from "./lib/hoverExpand";
   import { buildGraphRows, githubOwnerAvatar, graphPaths, isGithubUrl, type GraphRow } from "./lib/graph";
-  import { blockedReason, undoableKinds, undoEntryFor, undoItem as toUndoItem, type UndoItem } from "./lib/undo";
+  import {
+    canApply,
+    emptyHistory,
+    historyReduce,
+    undoableKinds,
+    undoEntryFor,
+    undoItem as toUndoItem,
+    type HistoryEvent,
+    type UndoDirection,
+    type UndoHistory,
+    type UndoItem,
+  } from "./lib/undo";
   import { checkForUpdate, installUpdate } from "./lib/updates";
-  import { refreshScope, watchRepository, type RepoChange } from "./lib/live";
+  import { idleLive, liveNext, liveReduce, refreshScope, watchRepository, type LiveQueue, type RepoChange } from "./lib/live";
   import { nearEnd, rowWindow } from "./lib/virtual";
+  import { pullKindOf, type GitActionKind, type PullKind } from "./lib/actions";
+  import { enterOp, failureText, leaveOp } from "./lib/opStatus";
+  import { dataOf, idle, latestGuard, type Resource } from "./lib/resource";
+  import { defaultSettings, normalizeSettings, type Settings } from "./lib/settings";
+  import { canCommit, composerReduce, type Amend, type ComposerEvent } from "./lib/composer";
+  import { visibleWarnings, warningsKey, type ConflictWarning, type ConflictWatch } from "./lib/conflictWatch";
+  import { abortAction, canContinue, continueAction, opLabel, repoOp, skipAction } from "./lib/repoOp";
+  import { tick } from "svelte";
   import type { Update } from "@tauri-apps/plugin-updater";
   import type {
     AiStatus,
@@ -104,57 +123,6 @@
 
   type RecentRepo = { name: string; path: string };
 
-  type Settings = {
-    confirmRisky: boolean;
-    clonePath: string;
-    graphLimit: number;
-    staleDays: number;
-    showAvatars: boolean;
-    pullMode: string;
-    /** Minutes between background `fetch --all --prune`; 0 turns it off. */
-    autoFetchMinutes: number;
-    refreshOnFocus: boolean;
-    detectConflicts: boolean;
-    /** Interface zoom, 0.7–1.6. */
-    zoom: number;
-    showLeftPanel: boolean;
-    showRightPanel: boolean;
-    /** App names for "Open in editor" / "Open terminal" (macOS `open -a`). */
-    editorApp: string;
-    terminalApp: string;
-    /** Repository paths pinned to ⌥⌘1–9 and the top of the launchpad. */
-    favorites: string[];
-    profiles: Profile[];
-    /** AI features send diffs and file contents to the Claude API; off until the user turns them on. */
-    aiEnabled: boolean;
-    aiModel: string;
-    workspaces: Workspace[];
-  };
-
-  const defaultSettings: Settings = {
-    confirmRisky: true,
-    // Filled in from the home directory on first launch (see initClonePath).
-    clonePath: "",
-    // Commits per page: the graph loads this many, then pages in as you scroll.
-    graphLimit: 500,
-    staleDays: 30,
-    showAvatars: true,
-    pullMode: "pull",
-    autoFetchMinutes: 5,
-    refreshOnFocus: true,
-    detectConflicts: true,
-    zoom: 1,
-    showLeftPanel: true,
-    showRightPanel: true,
-    editorApp: "",
-    terminalApp: "Terminal",
-    favorites: [],
-    profiles: [],
-    aiEnabled: false,
-    aiModel: "claude-opus-5-5",
-    workspaces: [],
-  };
-
   let state: RepositoryState | null = null;
   let tabs: AppTab[] = [{ id: "launchpad", kind: "launchpad", label: "Launchpad" }];
   let activeTabId = "launchpad";
@@ -179,7 +147,10 @@
   let resolvedContent = "";
   let commitMessage = "";
   let commitDescription = "";
-  let amendCommit = false;
+  // Amend is keyed to the HEAD it would rewrite; see lib/composer.ts.
+  let amend: Amend = { kind: "off" };
+  $: amendCommit = amend.kind !== "off";
+  $: amendLoading = amend.kind === "loading";
   let commandTarget = "";
   let branchName = "";
   let resetMode = "mixed";
@@ -202,11 +173,23 @@
   let unstagedOpen = true;
   let stagedOpen = true;
   let actionsOpen = false;
-  let settingsOpen = false;
+  // The Settings modal edits a copy; null means the modal is closed.
+  let settingsDraft: Settings | null = null;
   let settings: Settings = loadSettings();
   let recentRepos: RecentRepo[] = loadRecentRepos();
   let busy = false;
   let error = "";
+  // Nesting depth of user operations; see beginOp/endOp.
+  let opDepth = 0;
+  // A git mutation is running; a second one is ignored rather than interleaved.
+  let mutating = false;
+  // Bumped each time a repository open is requested. Loaders capture it and drop
+  // their result when it moved: that result belongs to a repository being left.
+  let repoEpoch = 0;
+  // Opens requested and not yet finished; mutations wait for none.
+  let switching = 0;
+  // Opens run one after another, so the backend ends on the last repository asked for.
+  let openChain: Promise<unknown> = Promise.resolve();
   let notice = "";
   let noticeTimer: ReturnType<typeof setTimeout> | null = null;
   let availableUpdate: Update | null = null;
@@ -216,80 +199,107 @@
   let pullMenuOpen = false;
   let branchMenuOpen = false;
 
-  const pullOptions = [
+  /** Opens one toolbar dropdown (or none): at most one is ever open. */
+  function openDropdown(which: "actions" | "pull" | "branch" | null) {
+    actionsOpen = which === "actions";
+    pullMenuOpen = which === "pull";
+    branchMenuOpen = which === "branch";
+  }
+
+  const pullOptions: { kind: PullKind; label: string }[] = [
     { kind: "pullMerge", label: "Pull (fast-forward if possible)" },
     { kind: "pull", label: "Pull (fast-forward only)" },
     { kind: "pullRebase", label: "Pull (rebase)" },
   ];
 
   // Undo and redo stacks per repository, kept for the session.
-  let undoHistory: Record<string, { undo: UndoItem[]; redo: UndoItem[] }> = {};
-  $: repoHistory = (state && undoHistory[state.root]) || { undo: [], redo: [] };
+  let undoHistory: Record<string, UndoHistory> = {};
+  $: repoHistory = (state && undoHistory[state.root]) || emptyHistory;
   $: undoItem = repoHistory.undo.at(-1) ?? null;
   $: redoItem = repoHistory.redo.at(-1) ?? null;
+
+  function applyHistory(root: string, event: HistoryEvent) {
+    undoHistory = { ...undoHistory, [root]: historyReduce(undoHistory[root] ?? emptyHistory, event) };
+  }
 
   function recordUndo(action: GitAction, before: RepositoryState | null, result: GitResult) {
     if (!before || !state || before.root !== state.root) return;
     const entry = undoEntryFor(action, before, state, result);
     if (!entry) return;
-    const current = undoHistory[state.root] ?? { undo: [], redo: [] };
-    undoHistory = {
-      ...undoHistory,
-      [state.root]: { undo: [...current.undo, toUndoItem(entry, state)].slice(-50), redo: [] },
-    };
+    applyHistory(state.root, { type: "recorded", item: toUndoItem(entry, state) });
   }
 
-  async function replay(direction: "undo" | "redo") {
-    if (!state || busy) return;
+  async function replay(direction: UndoDirection) {
+    if (!state || busy || mutating || switching > 0) return;
     const root = state.root;
-    const current = undoHistory[root] ?? { undo: [], redo: [] };
-    const item = current[direction].at(-1);
+    const item = (undoHistory[root] ?? emptyHistory)[direction].at(-1);
     if (!item) return;
     const verb = direction === "undo" ? "Undo" : "Redo";
-    busy = true;
-    error = "";
+    const label = item.entry.label;
+    mutating = true;
+    beginOp();
     notice = "";
     let failure = "";
+    let event: HistoryEvent | null = null;
     try {
-      const blocked = blockedReason(item, await getRepositoryState());
-      if (blocked === "dirty") {
-        failure = `${verb} ${item.entry.label} would discard uncommitted changes. Commit or stash them first.`;
-      } else if (blocked === "moved") {
-        // Every entry beneath it is older still, so none of them can apply either.
-        undoHistory = { ...undoHistory, [root]: { ...current, [direction]: [] } };
-        failure = `Can't ${direction} ${item.entry.label}: the repository has changed since.`;
+      const snapshot = await getRepositoryState();
+      const block = canApply(item, snapshot);
+      if (block === "dirty") {
+        failure = `${verb} ${label} would discard uncommitted changes. Commit or stash them first.`;
+      } else if (block === "operation") {
+        // A reset would fail or wreck the paused operation; keep the entry for afterwards.
+        failure = `Can't ${direction} ${label} while a ${opLabel(repoOp(snapshot)).toLowerCase()} is in progress. Finish or abort it first.`;
+      } else if (block === "moved") {
+        event = { type: "moved", direction };
+        failure = `Can't ${direction} ${label}: the repository has changed since.`;
       } else {
+        let stepsDone = 0;
         for (const step of item.entry[direction]) {
           const result = await runGitAction(step);
           if (!result.ok) {
-            failure = result.stderr || result.stdout || `${verb} ${item.entry.label} failed`;
+            const text = failureText(result, `${verb} ${label} failed`);
+            failure = stepsDone === 0 ? text : `${verb} ${label} was only partly applied: ${text}`;
             break;
           }
+          stepsDone += 1;
         }
         await refresh();
-        const next = { undo: [...current.undo], redo: [...current.redo] };
-        next[direction].pop();
-        if (!failure && state) {
-          next[direction === "undo" ? "redo" : "undo"].push(toUndoItem(item.entry, state));
-          notice = `${direction === "undo" ? "Undid" : "Redid"} ${item.entry.label}`;
+        if (failure) {
+          event = { type: "failed", direction, stepsDone };
+        } else if (state?.root === root) {
+          event = { type: "applied", direction, item: toUndoItem(item.entry, state) };
+          notice = `${direction === "undo" ? "Undid" : "Redid"} ${label}`;
+        } else {
+          // Every step ran but the entry can't be re-anchored here: drop it, as before.
+          event = { type: "failed", direction, stepsDone: Math.max(1, stepsDone) };
         }
-        undoHistory = { ...undoHistory, [root]: next };
       }
     } catch (err) {
       failure = String(err);
     } finally {
-      busy = false;
+      mutating = false;
+      endOp();
     }
+    if (event) applyHistory(root, event);
     if (failure) error = failure;
+  }
+
+  /** Starts a user operation: shows the busy bar; only the outermost one clears the last error. */
+  function beginOp() {
+    const next = enterOp(opDepth);
+    opDepth = next.depth;
+    busy = true;
+    if (next.outermost) error = "";
+  }
+
+  function endOp() {
+    opDepth = leaveOp(opDepth);
+    busy = opDepth > 0;
   }
 
   function setPullMode(kind: string) {
     settings = { ...settings, pullMode: kind };
-    try {
-      localStorage.setItem("kgit:settings", JSON.stringify(settings));
-    } catch {
-      /* localStorage unavailable */
-    }
+    persistSettings();
   }
 
   function runPullMenu(action: GitAction, label: string) {
@@ -327,6 +337,11 @@
     "cleanUntracked",
     "rebase",
     "merge",
+    // A skip discards that commit's changes.
+    "rebaseSkip",
+    "cherryPickSkip",
+    "revertSkip",
+    "amSkip",
   ]);
 
   $: staged = grouped(state, "staged");
@@ -334,6 +349,7 @@
   $: untracked = grouped(state, "untracked");
   $: conflicted = grouped(state, "conflicted");
   $: currentBranch = state?.currentBranch || "detached";
+  $: op = repoOp(state);
   $: totalChanges = state?.files.length ?? 0;
   $: wipModified = unstaged.length;
   $: wipAdded = untracked.length + staged.filter((file) => file.index === "A").length;
@@ -346,6 +362,8 @@
   $: visibleStaged = sortFiles(staged);
   $: diffRows = parseDiffRows(selectedDiff?.diff ?? "");
   $: hunkRows = diffRows.map((row, index) => ({ row, index })).filter((item) => item.row.kind === "hunk");
+  // A new diff can have fewer hunks than the one the selection was made in.
+  $: if (selectedHunk >= hunkRows.length) selectedHunk = Math.max(0, hunkRows.length - 1);
   $: graphRows = buildGraphRows(commits, { hasWip: totalChanges > 0, remotes: state?.remotes ?? [] });
   $: visibleGraphRows = filterGraphRows(graphRows, searchOpen ? searchQuery : "");
   // The column grows past its 130px floor (styles.css, --graph-column) only
@@ -399,18 +417,31 @@
     }
   }
 
+  function openSettings() {
+    settingsDraft = structuredClone(settings);
+  }
+
+  /** Applies the modal's draft; until now nothing typed there took effect. */
   function saveSettings() {
-    settings.graphLimit = Math.min(5000, Math.max(25, Math.round(Number(settings.graphLimit)) || 500));
-    settings.autoFetchMinutes = Math.min(1440, Math.max(0, Math.round(Number(settings.autoFetchMinutes)) || 0));
-    settings.staleDays = Math.min(3650, Math.max(1, Math.round(Number(settings.staleDays)) || 30));
-    try {
-      localStorage.setItem("kgit:settings", JSON.stringify(settings));
-    } catch {
-      /* localStorage unavailable */
-    }
-    settingsOpen = false;
+    if (!settingsDraft) return;
+    settings = normalizeSettings(settingsDraft);
+    persistSettings();
+    settingsDraft = null;
     notice = "Settings saved";
     void refresh();
+  }
+
+  function addDraftProfile() {
+    if (!settingsDraft) return;
+    settingsDraft.profiles = [
+      ...settingsDraft.profiles,
+      { id: crypto.randomUUID(), label: "Profile", name: state?.userName ?? "", email: state?.userEmail ?? "", signingKey: "", signingFormat: "", signCommits: false },
+    ];
+  }
+
+  function removeDraftProfile(index: number) {
+    if (!settingsDraft) return;
+    settingsDraft.profiles = settingsDraft.profiles.filter((_, i) => i !== index);
   }
 
   function loadRecentRepos(): RecentRepo[] {
@@ -434,7 +465,9 @@
 
   // ---- graph paging ----
   let graphExhausted = false;
-  let loadingMore = false;
+  // Loading the next page. "failed" stops automatic paging until the user retries.
+  let paging: { kind: "idle" } | { kind: "loading" } | { kind: "failed"; message: string } = { kind: "idle" };
+  const pagingGuard = latestGuard();
   let graphScroller: HTMLDivElement | null = null;
   let graphScrollTop = 0;
   let graphViewport = 600;
@@ -446,38 +479,70 @@
     const limit = Math.max(settings.graphLimit, commits.length);
     const graph = await getCommitGraph(limit, 0);
     graphExhausted = graph.commits.length < limit;
+    // History loads again, so a page that failed earlier may be retried.
+    if (paging.kind === "failed") paging = { kind: "idle" };
     return graph.commits;
   }
 
-  /** First page of a repository that was just opened, cloned or created. */
-  async function loadFreshGraph(): Promise<CommitNode[]> {
-    commits = [];
-    graphExhausted = false;
+  /** Puts the first page of a repository that was just opened, cloned or created
+   * on screen, dropping any paging still running for the one before. */
+  function applyFreshGraph(page: CommitNode[], exhausted: boolean) {
+    pagingGuard.invalidate();
+    paging = { kind: "idle" };
+    graphExhausted = exhausted;
+    commits = page;
     graphScrollTop = 0;
     if (graphScroller) graphScroller.scrollTop = 0;
-    return loadGraph();
   }
 
   async function loadMoreCommits() {
-    if (loadingMore || graphExhausted || !state) return;
-    loadingMore = true;
+    if (paging.kind !== "idle" || graphExhausted || !state) return;
+    const mine = pagingGuard.begin();
+    paging = { kind: "loading" };
     const root = state.root;
+    const epoch = repoEpoch;
+    const loaded = commits;
     try {
-      const page = await getCommitGraph(settings.graphLimit, commits.length);
-      if (state?.root !== root) return;
+      const page = await getCommitGraph(settings.graphLimit, loaded.length);
+      // A fresh graph load took over paging.
+      if (!mine()) return;
+      paging = { kind: "idle" };
+      // Another repository, or a refresh replaced the list: this page was read with a stale skip.
+      if (epoch !== repoEpoch || state?.root !== root) return;
+      if (commits !== loaded) {
+        // Same repository, list replaced: no new scroll may come, so ask again with the new skip.
+        // Runs once per replacement; the next fetch keeps whatever list is current.
+        await tick();
+        if (epoch === repoEpoch && state?.root === root && commits !== loaded) loadMoreIfNearEnd();
+        return;
+      }
       const seen = new Set(commits.map((commit) => commit.hash));
       commits = [...commits, ...page.commits.filter((commit) => !seen.has(commit.hash))];
       graphExhausted = page.commits.length < settings.graphLimit;
     } catch (err) {
+      if (!mine()) return;
+      if (epoch !== repoEpoch || state?.root !== root) {
+        paging = { kind: "idle" };
+        return;
+      }
+      paging = { kind: "failed", message: String(err) };
       error = String(err);
-    } finally {
-      loadingMore = false;
     }
+  }
+
+  function retryLoadMore() {
+    paging = { kind: "idle" };
+    void loadMoreCommits();
   }
 
   function onGraphScroll() {
     if (!graphScroller) return;
     graphScrollTop = graphScroller.scrollTop;
+    loadMoreIfNearEnd();
+  }
+
+  /** The scroll handler's paging check: loads the next page when the end of the list is in reach. */
+  function loadMoreIfNearEnd() {
     if (searchOpen && searchQuery.trim()) return;
     if (nearEnd(visibleGraphRows.length, ROW_HEIGHT, graphScrollTop - wipOffset, graphViewport)) void loadMoreCommits();
   }
@@ -487,7 +552,7 @@
   $: windowRows = visibleGraphRows.slice(graphWindow.start, graphWindow.end);
   // A short first page (or a filter) can leave the viewport unfilled with no
   // scroll to trigger paging; keep loading until it fills or history ends.
-  $: if (state && !graphExhausted && !loadingMore && !(searchOpen && searchQuery.trim()) && visibleGraphRows.length * ROW_HEIGHT < graphViewport) {
+  $: if (state && !graphExhausted && paging.kind === "idle" && !(searchOpen && searchQuery.trim()) && visibleGraphRows.length * ROW_HEIGHT < graphViewport) {
     void loadMoreCommits();
   }
 
@@ -497,15 +562,19 @@
   async function refresh(options: { quiet?: boolean } = {}) {
     const quiet = options.quiet ?? false;
     if (!quiet) {
-      busy = true;
-      error = "";
+      beginOp();
     }
+    const epoch = repoEpoch;
     try {
       const before = state?.root;
       const [nextState, nextCommits] = await Promise.all([getRepositoryState(), loadGraph()]);
+      // A repository open was requested meanwhile; this result is for the one being left.
+      if (epoch !== repoEpoch) return;
       if (quiet && before && nextState.root !== before) return;
       state = nextState;
-      syncRepoTab(nextState.root, nextState.root.split("/").filter(Boolean).at(-1) ?? "repo");
+      if (nextState.root !== before) resetRepoScopedState();
+      // A background refresh never re-activates the repository tab (or re-adds a closed one).
+      syncRepoTab(nextState.root, nextState.root.split("/").filter(Boolean).at(-1) ?? "repo", !quiet);
       commits = nextCommits;
       const keptStash =
         selectedCommit && isStash(selectedCommit.hash) && nextState.stashes.some((stash) => stash.name === selectedCommit?.hash)
@@ -517,14 +586,16 @@
       const shown = kept ?? cleanHeadCommit(nextState, nextCommits);
       selectedCommit = shown;
       if (shown) {
-        if (!quiet || commitDetail?.hash !== shown.hash) await loadCommitDetail(shown.hash);
+        // Compare what was requested: a stash's detail carries the real SHA, not the stash name.
+        if (!quiet || detailFor !== shown.hash) await loadCommitDetail(shown.hash);
       } else {
         commitDetail = null;
+        detailFor = null;
       }
     } catch (err) {
       if (!quiet) error = String(err);
     } finally {
-      if (!quiet) busy = false;
+      if (!quiet) endOp();
     }
   }
 
@@ -532,15 +603,25 @@
   async function refreshStatus() {
     if (!state) return;
     const root = state.root;
+    const epoch = repoEpoch;
     try {
       const status = await getWorktreeStatus();
-      if (!state || state.root !== root) return;
+      if (epoch !== repoEpoch || !state || state.root !== root) return;
       state = { ...state, ...status };
       // Keep an open working-tree diff in step with the file on disk.
       if (centerMode === "file" && diffContext === "worktree" && selectedFile && !conflict && fileViewMode === "diff") {
         const file = selectedFile;
         if (state.files.some((entry) => entry.path === file.path && normalizedGroup(entry) === file.group)) {
-          selectedDiff = await getFileDiff(file.path, file.group === "staged");
+          const diff = await getFileDiff(file.path, file.group === "staged");
+          // Another file may have been opened while the diff loaded.
+          if (
+            epoch === repoEpoch &&
+            selectedFile?.path === file.path &&
+            selectedFile.group === file.group &&
+            diffContext === "worktree"
+          ) {
+            selectedDiff = diff;
+          }
         }
       }
     } catch {
@@ -551,7 +632,8 @@
   // ---- early conflict detection ----
   // After each refresh, test-merge the branch's merge target(s) into HEAD
   // (git merge-tree: nothing is touched) and warn before conflicts bite.
-  let conflictWarnings: ConflictCheck[] = [];
+  let conflictWatch: ConflictWatch = { kind: "off" };
+  // warningsKey() of the warnings last dismissed: they stay hidden until what conflicts changes.
   let dismissedConflictKey = "";
   // Where the current branch was created from (its reflog), else the repo default.
   let baseBranchFor: { root: string; branch: string; base: string | null } = { root: "", branch: "", base: null };
@@ -561,7 +643,9 @@
   // moves a remote branch without changing anything else the key covers.
   let refsVersion = 0;
   $: currentTracking = state?.branches.find((branch) => branch.current);
-  $: conflictKey = state && settings.detectConflicts
+  // What a result is valid for. A refsVersion bump alone re-checks but keeps the
+  // current warnings on screen meanwhile; anything else hides them until re-checked.
+  $: conflictScope = state && settings.detectConflicts
     ? [
         state.root,
         state.head,
@@ -570,19 +654,25 @@
         state.remoteBranches.length,
         currentTracking?.ahead ?? 0,
         currentTracking?.behind ?? 0,
-        refsVersion,
       ].join("|")
     : "";
-  $: if (conflictKey) scheduleConflictCheck(conflictKey);
-  $: visibleConflictWarnings = conflictKey && conflictKey === dismissedConflictKey ? [] : conflictWarnings;
+  $: conflictKey = conflictScope ? `${conflictScope}|${refsVersion}` : "";
+  $: scheduleConflictCheck(conflictKey, conflictScope);
+  $: visibleConflictWarnings = visibleWarnings(conflictWatch, conflictScope, dismissedConflictKey, currentBranch);
 
-  function scheduleConflictCheck(key: string) {
+  function scheduleConflictCheck(key: string, scope: string) {
     if (conflictTimer) clearTimeout(conflictTimer);
-    conflictTimer = setTimeout(() => void runConflictCheck(key), 800);
+    conflictTimer = null;
+    if (!key) {
+      conflictWatch = { kind: "off" };
+      return;
+    }
+    if (conflictWatch.kind === "off" || conflictWatch.key !== scope) conflictWatch = { kind: "pending", key: scope };
+    conflictTimer = setTimeout(() => void runConflictCheck(key, scope), 800);
   }
 
   async function conflictTargets(): Promise<string[]> {
-    if (!state?.currentBranch || state.merging || state.rebasing) return [];
+    if (!state?.currentBranch || repoOp(state).kind !== "none") return [];
     if (baseBranchFor.root !== state.root || baseBranchFor.branch !== (state.currentBranch ?? "")) {
       const branch = state.currentBranch;
       baseBranchFor = { root: state.root, branch: branch ?? "", base: await getBaseBranch(branch).catch(() => null) };
@@ -598,70 +688,93 @@
     return targets;
   }
 
-  async function runConflictCheck(key: string) {
+  async function runConflictCheck(key: string, scope: string) {
+    let warnings: ConflictWarning[] = [];
     try {
       const targets = await conflictTargets();
       const results = await Promise.all(targets.map((target) => checkConflicts(target).catch(() => null)));
-      if (key !== conflictKey) return;
-      conflictWarnings = results.filter((result): result is ConflictCheck => !!result && result.conflicts);
+      warnings = results
+        .filter((result): result is ConflictCheck => !!result && result.conflicts)
+        .map((result) => ({ target: result.target, files: result.files }));
     } catch {
-      conflictWarnings = [];
+      warnings = [];
     }
+    // A result for a key that has since moved belongs to another branch or repository.
+    if (key !== conflictKey) return;
+    conflictWatch = { kind: "checked", key: scope, warnings };
+  }
+
+  function dismissConflictWarnings() {
+    if (conflictWatch.kind === "checked") dismissedConflictKey = warningsKey(currentBranch, conflictWatch.warnings);
   }
 
   // ---- live updates: file watcher, window focus, auto-fetch ----
-  let liveQueued: "full" | "status" | null = null;
-  let liveRunning = false;
+  let live: LiveQueue = idleLive;
   let watchedRoot = "";
   let stopWatching: (() => void) | null = null;
+  // Bumped per startWatching call, so a subscription that resolves late is dropped.
+  let watchGeneration = 0;
   let lastLiveRefresh = 0;
   let lastFetchAt: number | null = null;
 
-  async function onRepoChange(change: Pick<RepoChange, "worktree" | "index" | "refs">) {
+  function onRepoChange(change: Pick<RepoChange, "worktree" | "index" | "refs">): Promise<void> {
     const scope = refreshScope(change);
-    if (!scope || !state) return;
-    liveQueued = liveQueued === "full" || scope === "full" ? "full" : "status";
-    if (liveRunning) return;
-    liveRunning = true;
-    try {
-      while (liveQueued) {
-        // A user action is running and refreshes when it finishes.
-        if (busy) {
-          liveQueued = null;
-          break;
-        }
-        const next = liveQueued;
-        liveQueued = null;
+    if (!scope || !state) return Promise.resolve();
+    live = liveReduce(live, { type: "change", scope });
+    return drainLive();
+  }
+
+  async function drainLive() {
+    for (;;) {
+      const next = liveNext(live, busy);
+      // "wait": the `$:` below resumes once the user action or running refresh ends.
+      if (next === null || next === "wait") return;
+      live = liveReduce(live, { type: "started" });
+      try {
         if (next === "full") {
           await refresh({ quiet: true });
           refsVersion += 1;
         } else await refreshStatus();
         lastLiveRefresh = Date.now();
+      } finally {
+        live = liveReduce(live, { type: "finished" });
       }
-    } finally {
-      liveRunning = false;
     }
   }
 
+  $: if (!busy && live.queued && !live.running) void drainLive();
+
   async function startWatching() {
+    const generation = ++watchGeneration;
     stopWatching?.();
     stopWatching = null;
     try {
-      stopWatching = await watchRepository((change) => {
+      const unsubscribe = await watchRepository((change) => {
         if (change.root === state?.root) void onRepoChange(change);
       });
+      if (generation !== watchGeneration) unsubscribe();
+      else stopWatching = unsubscribe;
     } catch (err) {
       // Watching is best effort: focus refresh and manual refresh still work.
       console.warn("kGit: file watching unavailable", err);
     }
   }
 
+  let initialFetchTimer: ReturnType<typeof setTimeout> | null = null;
+
   $: if (state?.root && state.root !== watchedRoot) {
     watchedRoot = state.root;
     void startWatching();
     // Fetch once soon after opening, so ahead/behind and the conflict check
     // start from the remote's current state rather than the last fetch.
-    if (settings.autoFetchMinutes && !isDemo) setTimeout(() => void backgroundFetch(), 2000);
+    if (initialFetchTimer) clearTimeout(initialFetchTimer);
+    initialFetchTimer = null;
+    if (settings.autoFetchMinutes && !isDemo) {
+      initialFetchTimer = setTimeout(() => {
+        initialFetchTimer = null;
+        void backgroundFetch();
+      }, 2000);
+    }
   }
 
   function onWindowFocus() {
@@ -670,22 +783,37 @@
   }
 
   let autoFetchTimer: ReturnType<typeof setInterval> | null = null;
-  $: scheduleAutoFetch(settings.autoFetchMinutes, state?.root ?? "");
+  let scheduledAutoFetchKey: string | null = null;
+  // Re-arm only when the interval or the repository changes: re-running on every
+  // `settings`/`state` reassignment restarted the interval so it never elapsed.
+  $: autoFetchKey = `${settings.autoFetchMinutes}|${state?.root ?? ""}`;
+  $: if (autoFetchKey !== scheduledAutoFetchKey) scheduleAutoFetch(autoFetchKey);
 
-  function scheduleAutoFetch(minutes: number, root: string) {
+  function scheduleAutoFetch(key: string) {
+    scheduledAutoFetchKey = key;
     if (autoFetchTimer) clearInterval(autoFetchTimer);
     autoFetchTimer = null;
+    const separator = key.indexOf("|");
+    const minutes = Number(key.slice(0, separator));
+    const root = key.slice(separator + 1);
     if (!root || !minutes || isDemo) return;
     autoFetchTimer = setInterval(() => void backgroundFetch(), minutes * 60_000);
   }
 
+  let fetching = false;
+
   async function backgroundFetch() {
-    if (busy || !state?.remotes.length) return;
-    const result = await runGitAction({ kind: "fetchAll" }).catch(() => null);
-    if (!result?.ok) return;
-    lastFetchAt = Date.now();
-    // The watcher sees the ref updates too; this covers remotes it can't.
-    await onRepoChange({ worktree: false, index: false, refs: true });
+    if (fetching || busy || !state?.remotes.length) return;
+    fetching = true;
+    try {
+      const result = await runGitAction({ kind: "fetchAll" }).catch(() => null);
+      if (!result?.ok) return;
+      lastFetchAt = Date.now();
+      // The watcher sees the ref updates too; this covers remotes it can't.
+      await onRepoChange({ worktree: false, index: false, refs: true });
+    } finally {
+      fetching = false;
+    }
   }
 
   function normalizedGroup(file: FileStatus): FileStatus["group"] {
@@ -703,10 +831,15 @@
     return repositoryState?.files.filter((file) => normalizedGroup(file) === group) ?? [];
   }
 
-  function syncRepoTab(path: string, label: string) {
-    rememberRepo(path, label);
+  /** With `activate` false only an existing tab's label is updated. */
+  function syncRepoTab(path: string, label: string, activate = true) {
     const id = `repo:${path}`;
     const existing = tabs.find((tab) => tab.id === id);
+    if (!activate) {
+      if (existing && existing.label !== label) tabs = tabs.map((tab) => (tab.id === id ? { ...tab, label } : tab));
+      return;
+    }
+    rememberRepo(path, label);
     if (existing) {
       tabs = tabs.map((tab) => (tab.id === id ? { ...tab, label } : tab));
       activeTabId = id;
@@ -717,28 +850,58 @@
   }
 
   function switchToTab(tab: AppTab) {
-    activeTabId = tab.id;
-    if (tab.kind === "launchpad") {
-      centerMode = "launchpad";
+    if (tab.kind === "launchpad" || !tab.path) {
+      activeTabId = tab.id;
+      if (tab.kind === "launchpad") centerMode = "launchpad";
       return;
     }
-    if (tab.path) {
+    if (activeTabId === tab.id && state?.root === tab.path) {
+      // Already showing this repository: no reload.
       centerMode = "graph";
-      void openRepositoryPath(tab.path, true);
+      return;
     }
+    const previousTab = activeTabId;
+    const previousMode = centerMode;
+    const previousRoot = state?.root;
+    activeTabId = tab.id;
+    centerMode = "graph";
+    void requestOpen(tab.path, true).then((outcome) => {
+      if (outcome !== "failed" && outcome !== "refused") return;
+      // The highlight follows the repository actually shown (a failed open resynchronised
+      // with the backend, which may have moved); a superseded open leaves it to the newer one.
+      const shownTab = state ? tabs.find((item) => item.id === `repo:${state?.root}`) : undefined;
+      if (activeTabId !== tab.id && activeTabId !== shownTab?.id) return;
+      activeTabId = shownTab?.id ?? previousTab;
+      // The view mode belonged to the repository shown before; keep it only if that one still is.
+      if (state?.root === previousRoot) centerMode = previousMode;
+    });
   }
+
+  const SWITCH_REFUSED = "Wait for the running git command to finish, then switch.";
 
   let closedTabs: AppTab[] = [];
 
+  // Closed tabs whose reopen is under way; a second ⇧⌘T meanwhile takes the one before.
+  const reopening = new Set<AppTab>();
+
   function reopenClosedTab() {
-    const tab = closedTabs.at(-1);
+    const tab = closedTabs.filter((item) => !reopening.has(item)).at(-1);
     if (!tab?.path) return;
-    closedTabs = closedTabs.slice(0, -1);
-    void openRepositoryPath(tab.path);
+    // The entry stays until the open succeeds, so a refused or failed ⇧⌘T can be tried again.
+    reopening.add(tab);
+    void requestOpen(tab.path).then((outcome) => {
+      reopening.delete(tab);
+      if (outcome === "opened") closedTabs = closedTabs.filter((item) => item !== tab);
+    });
   }
 
   function closeTab(tab: AppTab) {
     if (tab.kind === "launchpad") return;
+    // The next tab's open would be refused and the mutation's refresh would bring this one back.
+    if (mutating && activeTabId === tab.id) {
+      notice = SWITCH_REFUSED;
+      return;
+    }
     closedTabs = [...closedTabs.filter((item) => item.id !== tab.id), tab].slice(-20);
     const remaining = tabs.filter((item) => item.id !== tab.id);
     tabs = remaining.length ? remaining : [{ id: "launchpad", kind: "launchpad", label: "Launchpad" }];
@@ -749,9 +912,12 @@
     }
   }
 
-  /** Runs a git action; resolves true only when it succeeded. */
-  async function execute(action: GitAction, label: string): Promise<boolean> {
+  /** Runs a git action; resolves true only when it succeeded. `confirmed` skips the
+   * risky-action prompt for a caller that already asked. */
+  async function execute(action: GitAction, label: string, options: { confirmed?: boolean } = {}): Promise<boolean> {
+    if (mutating || switching > 0) return false;
     if (
+      !options.confirmed &&
       riskyActions.has(action.kind) &&
       settings.confirmRisky &&
       !confirm(`${label} can rewrite or discard repository state. Continue?`)
@@ -759,11 +925,11 @@
       return false;
     }
 
+    mutating = true;
     actionsOpen = false;
     pullMenuOpen = false;
     branchMenuOpen = false;
-    busy = true;
-    error = "";
+    beginOp();
     notice = "";
     try {
       // Read fresh rather than trusting the last refresh: undo returns to this HEAD.
@@ -805,44 +971,54 @@
       error = String(err);
       return false;
     } finally {
-      busy = false;
+      mutating = false;
+      endOp();
     }
   }
 
   // Amend: ticking the box loads the previous commit's summary and
   // description into the composer, keeping whatever was typed so unticking
   // can put it back (unless the loaded message has since been edited).
-  let amendDraft: { message: string; description: string } | null = null;
-  let amendLoaded: { message: string; description: string } | null = null;
-  let amendLoading = false;
+  function dispatchComposer(event: ComposerEvent) {
+    const next = composerReduce(amend, event);
+    amend = next.amend;
+    if (next.draft) {
+      commitMessage = next.draft.message;
+      commitDescription = next.draft.description;
+    }
+  }
 
   async function setAmend(checked: boolean) {
-    amendCommit = checked;
-    if (checked) {
-      amendDraft = { message: commitMessage, description: commitDescription };
-      amendLoaded = null;
-      amendLoading = true;
-      try {
-        const head = await getCommitDetail("HEAD");
-        if (!amendCommit) return;
-        commitMessage = head.subject;
-        commitDescription = head.body.trim();
-        amendLoaded = { message: commitMessage, description: commitDescription };
-      } catch (err) {
-        error = `Could not load the previous commit: ${String(err)}`;
-      } finally {
-        amendLoading = false;
-      }
+    const current = { message: commitMessage, description: commitDescription };
+    if (!checked) {
+      dispatchComposer({ type: "amendOff", current });
       return;
     }
-    const untouched =
-      !amendLoaded || (commitMessage === amendLoaded.message && commitDescription === amendLoaded.description);
-    if (amendDraft && untouched) {
-      commitMessage = amendDraft.message;
-      commitDescription = amendDraft.description;
+    const head = state?.head ?? "";
+    dispatchComposer({ type: "amendOn", head, current });
+    try {
+      const detail = await getCommitDetail("HEAD");
+      dispatchComposer({ type: "amendLoaded", head, loaded: { message: detail.subject, description: detail.body.trim() } });
+    } catch (err) {
+      const before = amend;
+      dispatchComposer({ type: "amendFailed", head, error: String(err) });
+      if (amend !== before) error = `Could not load the previous commit: ${String(err)}`;
     }
-    amendDraft = null;
-    amendLoaded = null;
+  }
+
+  // HEAD moved (commit, pull, checkout, undo, another repository): amend turns itself off.
+  let composerHead = "";
+  $: onHeadChange(state?.head ?? "");
+
+  function onHeadChange(head: string) {
+    if (head === composerHead) return;
+    composerHead = head;
+    dispatchComposer({ type: "headChanged", head, current: { message: commitMessage, description: commitDescription } });
+  }
+
+  /** The Commit button's disabled condition, for the ⌘↩ shortcut. */
+  function commitBlocked() {
+    return busy || !canCommit(amend) || !commitMessage.trim() || (!amendCommit && staged.length === 0);
   }
 
   async function commitChanges() {
@@ -854,47 +1030,92 @@
     if (!done) return;
     commitMessage = "";
     commitDescription = "";
-    amendCommit = false;
-    amendDraft = null;
-    amendLoaded = null;
+    dispatchComposer({ type: "committed" });
+  }
+
+  // Only the latest commit-detail request may apply its result.
+  const detailGuard = latestGuard();
+  /** The hash or stash name whose detail was last requested. */
+  let detailFor: string | null = null;
+
+  /** Starts a guarded load: its result applies only while it is the guard's latest
+   * request and no repository open was requested since. */
+  function beginLoad(guard: { begin(): () => boolean }): () => boolean {
+    const mine = guard.begin();
+    const epoch = repoEpoch;
+    return () => mine() && epoch === repoEpoch;
   }
 
   async function loadCommitDetail(hash: string) {
+    const mine = detailGuard.begin();
+    const epoch = repoEpoch;
+    const current = () => mine() && epoch === repoEpoch;
+    detailFor = hash;
     commitDetailBusy = true;
     signature = null;
     try {
-      commitDetail = isStash(hash) ? await getStashDetail(hash) : await getCommitDetail(hash);
-      if (!isStash(hash) && commitDetail) {
-        const forHash = commitDetail.hash;
+      const detail = isStash(hash) ? await getStashDetail(hash) : await getCommitDetail(hash);
+      if (!current()) return;
+      commitDetail = detail;
+      if (!isStash(hash) && detail) {
+        const forHash = detail.hash;
         void getCommitSignature(forHash)
           .then((value) => {
-            if (commitDetail?.hash === forHash) signature = value.status === "N" ? null : value;
+            if (current() && commitDetail?.hash === forHash) signature = value.status === "N" ? null : value;
           })
           .catch(() => {});
       }
     } catch (err) {
+      if (!current()) return;
       commitDetail = null;
+      // Let the next refresh try again.
+      detailFor = null;
       error = String(err);
     } finally {
-      commitDetailBusy = false;
+      // The spinner belongs to the latest request, even one dropped for a repository switch.
+      if (mine()) commitDetailBusy = false;
     }
   }
 
   async function selectCommit(commit: CommitNode | null) {
     selectedCommit = commit;
     commitDetail = null;
-    if (!commit) return;
+    if (!commit) {
+      detailGuard.invalidate();
+      detailFor = null;
+      commitDetailBusy = false;
+      return;
+    }
     await loadCommitDetail(commit.hash);
+  }
+
+  // What the center pane is loading (a diff, conflict or file view): only the latest applies.
+  const fileGuard = latestGuard();
+  // The file/blame/history view of the open file has its own token, so switching the
+  // view mode never cancels a diff still loading; it is invalidated when the file changes.
+  const auxGuard = latestGuard();
+
+  function clearFileAuxiliary() {
+    fileText = "";
+    blameLines = [];
+    historyEntries = [];
   }
 
   async function openCommitFile(change: CommitFileChange) {
     if (!commitDetail) return;
-    busy = true;
-    error = "";
+    const current = beginLoad(fileGuard);
+    beginOp();
     try {
-      selectedDiff = isStash(selectedCommit?.hash)
+      const diff = isStash(selectedCommit?.hash)
         ? await getStashFileDiff(selectedCommit!.hash, change.path)
         : await getCommitFileDiff(commitDetail.hash, change.path);
+      if (!current()) return;
+      // Only now, so a diff that fails to load leaves the history or blame it was opened from.
+      if (diffContext !== "commit" || commitFilePath !== change.path) {
+        auxGuard.invalidate();
+        clearFileAuxiliary();
+      }
+      selectedDiff = diff;
       diffContext = "commit";
       commitFilePath = change.path;
       selectedFile = null;
@@ -902,9 +1123,9 @@
       fileViewMode = "diff";
       centerMode = "file";
     } catch (err) {
-      error = String(err);
+      if (current()) error = String(err);
     } finally {
-      busy = false;
+      endOp();
     }
   }
 
@@ -952,6 +1173,7 @@
   }
 
   function closeFileView() {
+    auxGuard.invalidate();
     centerMode = "graph";
     selectedFile = null;
     selectedDiff = null;
@@ -961,25 +1183,32 @@
   }
 
   async function openConflict(file: FileStatus) {
+    auxGuard.invalidate();
     selectedFile = file;
     selectedDiff = null;
     conflict = null;
     resolvedContent = "";
+    const current = beginLoad(fileGuard);
     if (file.group !== "conflicted") return;
 
-    busy = true;
-    error = "";
+    beginOp();
     try {
-      conflict = await getConflictFile(file.path);
-      resolvedContent = conflict.working;
+      const next = await getConflictFile(file.path);
+      if (!current()) return;
+      conflict = next;
+      resolvedContent = next.working;
+      conflictOpened = op.kind !== "none";
     } catch (err) {
-      error = String(err);
+      if (current()) error = String(err);
     } finally {
-      busy = false;
+      endOp();
     }
   }
 
   async function openFile(file: FileStatus) {
+    // Any auxiliary load in flight is for the previous open; this one starts its own.
+    auxGuard.invalidate();
+    if (diffContext !== "worktree" || selectedFile?.path !== file.path) clearFileAuxiliary();
     selectedFile = file;
     selectedDiff = null;
     selectedHunk = 0;
@@ -991,36 +1220,62 @@
       return;
     }
 
-    busy = true;
-    error = "";
+    const current = beginLoad(fileGuard);
+    beginOp();
     try {
-      selectedDiff = await getFileDiff(file.path, file.group === "staged");
+      const diff = await getFileDiff(file.path, file.group === "staged");
+      if (!current()) return;
+      selectedDiff = diff;
       if (fileViewMode !== "diff") await loadFileAuxiliary(file);
     } catch (err) {
-      error = String(err);
+      if (current()) error = String(err);
     } finally {
-      busy = false;
+      endOp();
     }
   }
 
-  async function saveResolution() {
-    if (!conflict) return;
-    busy = true;
-    error = "";
+  /** Writes the merge editor's result; resolves true only when it was saved. */
+  async function saveResolution(): Promise<boolean> {
+    if (!conflict) return false;
+    const path = conflict.path;
+    beginOp();
     try {
-      const result = await saveConflictResolution(conflict.path, resolvedContent);
+      const result = await saveConflictResolution(path, resolvedContent);
       if (!result.ok) error = result.stderr || "Unable to save resolution";
       await refresh();
-      notice = `Saved ${conflict.path}`;
+      if (result.ok) notice = `Saved ${path}`;
+      return result.ok;
     } catch (err) {
       error = String(err);
+      return false;
     } finally {
-      busy = false;
+      endOp();
     }
   }
 
   function useVersion(content?: string | null) {
-    if (content != null) resolvedContent = content;
+    if (content == null) return;
+    resolvedContent = content;
+    // The text is now one whole side; per-region picks no longer describe it.
+    conflictChoices = {};
+  }
+
+  // Whether the merge editor was opened during a merge/rebase/…, so its end closes it.
+  let conflictOpened = false;
+
+  /** Closes the merge editor; `leaveFile` also leaves the file view showing its file. */
+  function closeMergeEditor(leaveFile = true) {
+    const path = conflict?.path;
+    conflict = null;
+    resolvedContent = "";
+    conflictChoices = {};
+    conflictOpened = false;
+    if (leaveFile && path && centerMode === "file" && diffContext === "worktree" && selectedFile?.path === path) closeFileView();
+  }
+
+  // Close when the conflict is gone: resolved elsewhere, aborted, or the operation ended.
+  $: if (conflict && state && (!conflicted.some((file) => file.path === conflict?.path) || (conflictOpened && op.kind === "none"))) {
+    closeMergeEditor();
   }
 
   // ---- per-conflict resolution ----
@@ -1041,13 +1296,12 @@
     if (!conflict) return;
     if (hasMarkers(resolvedContent) && !confirm("The result still has conflict markers. Mark it resolved anyway?")) return;
     const path = conflict.path;
-    await saveResolution();
-    if (error) return;
+    if (!(await saveResolution())) return;
     const done = await execute({ kind: "markResolved", path }, `Resolve ${path}`);
-    if (done) conflict = null;
+    if (done && conflict?.path === path) closeMergeEditor();
   }
 
-  function fileAction(file: FileStatus, kind: string, label: string) {
+  function fileAction(file: FileStatus, kind: GitActionKind, label: string) {
     execute({ kind, path: file.path }, label);
   }
 
@@ -1057,25 +1311,28 @@
     await openRepositoryPath(path);
   }
 
-  async function openCreatePrompt() {
+  async function openCreatePrompt(): Promise<boolean> {
+    if (mutating) return false;
     const path = prompt("Create repository at path", `${settings.clonePath.replace(/\/$/, "")}/new-repo`);
-    if (!path?.trim()) return;
-    busy = true;
-    error = "";
-    try {
-      state = await createRepository(path.trim());
-      commits = await loadFreshGraph();
-      selectedFile = null;
-      selectedDiff = null;
-      await selectCommit(cleanHeadCommit(state, commits));
-      centerMode = "graph";
-      syncRepoTab(state.root, state.root.split("/").filter(Boolean).at(-1) ?? "repo");
-      notice = `Created ${state.root}`;
-    } catch (err) {
-      error = String(err);
-    } finally {
-      busy = false;
-    }
+    if (!path?.trim()) return false;
+    const outcome = await queueOpen(async (epoch) => {
+      beginOp();
+      try {
+        const next = await createRepository(path.trim());
+        if (epoch !== repoEpoch) return "superseded";
+        if (!(await showRepository(next, epoch))) return "superseded";
+        notice = `Created ${next.root}`;
+        return "opened";
+      } catch (err) {
+        if (epoch !== repoEpoch) return "superseded";
+        error = String(err);
+        await resyncAfterFailedOpen(epoch);
+        return "failed";
+      } finally {
+        endOp();
+      }
+    });
+    return outcome === "opened";
   }
   async function afterClone(next: RepositoryState) {
     // Close first: once `cloneRepository` has succeeded the dialog's job is
@@ -1083,44 +1340,142 @@
     // App's own error banner rather than reopen a "clone failed" state in a
     // dialog that already reported success.
     cloneOpen = false;
-    state = next;
+    // The clone already pointed the backend at `next`; it still takes its turn
+    // in the open queue so an open requested after it applies after it.
+    await queueOpen(async (epoch) => {
+      try {
+        if (!(await showRepository(next, epoch))) return "superseded";
+        notice = `Cloned ${next.root}`;
+        return "opened";
+      } catch (err) {
+        if (epoch !== repoEpoch) return "superseded";
+        error = String(err);
+        await resyncAfterFailedOpen(epoch);
+        return "failed";
+      }
+    });
+  }
+
+  type OpenOutcome = "opened" | "failed" | "superseded" | "refused";
+
+  /** Queues an open behind any running one. Takes its epoch now; when its turn
+   * comes and a newer open was requested meanwhile, it is skipped untried. */
+  function queueOpen(run: (epoch: number) => Promise<OpenOutcome>): Promise<OpenOutcome> {
+    const epoch = ++repoEpoch;
+    switching += 1;
+    const step = (): Promise<OpenOutcome> => (epoch !== repoEpoch ? Promise.resolve("superseded") : run(epoch));
+    const result = openChain.then(step, step).finally(() => {
+      switching -= 1;
+    });
+    openChain = result.catch(() => undefined);
+    return result;
+  }
+
+  /** Puts a just-opened repository on screen; false when a newer open superseded it. */
+  async function showRepository(next: RepositoryState, epoch: number): Promise<boolean> {
+    // The first page is read before anything on screen changes, so a superseded open
+    // never leaves `state` on a repository whose graph was not loaded.
+    const limit = settings.graphLimit;
+    let page: CommitNode[] = [];
+    let graphFailure: unknown = null;
     try {
-      commits = await loadFreshGraph();
-      selectedFile = null;
-      selectedDiff = null;
-      await selectCommit(cleanHeadCommit(state, commits));
-      centerMode = "graph";
-      syncRepoTab(state.root, state.root.split("/").filter(Boolean).at(-1) ?? "repo");
-      notice = `Cloned ${state.root}`;
+      page = (await getCommitGraph(limit, 0)).commits;
     } catch (err) {
-      error = String(err);
+      graphFailure = err;
     }
+    if (epoch !== repoEpoch) return false;
+    const previousRoot = state?.root;
+    state = next;
+    if (next.root !== previousRoot) resetRepoScopedState();
+    // The backend is on `next` now: show it even when its history failed to load.
+    applyFreshGraph(page, graphFailure === null && page.length < limit);
+    selectedFile = null;
+    selectedDiff = null;
+    await selectCommit(cleanHeadCommit(state, commits));
+    if (epoch !== repoEpoch) return false;
+    centerMode = "graph";
+    syncRepoTab(next.root, next.root.split("/").filter(Boolean).at(-1) ?? "repo");
+    // Shown, but the open still failed: the caller reports the error.
+    if (graphFailure !== null) throw graphFailure;
+    return true;
+  }
+
+  /** After a failed open, shows whatever repository the backend is on: an earlier open
+   * in the chain may have moved it before a newer one superseded it. A full refresh
+   * either way, so the repository shown, its graph and the highlighted tab all match
+   * the backend. The open's failure message stays visible. */
+  async function resyncAfterFailedOpen(epoch: number) {
+    if (!state || epoch !== repoEpoch) return;
+    const failure = error;
+    try {
+      const current = await getRepositoryState();
+      if (epoch !== repoEpoch) return;
+      if (state && current.root === state.root) await refresh();
+      else await showRepository(current, epoch);
+    } catch {
+      /* the failure being reported is the open's */
+    }
+    if (epoch === repoEpoch) error = failure;
+  }
+
+  /** Clears everything that belongs to one repository, when a different one is shown. */
+  function resetRepoScopedState() {
+    closeMergeEditor(false);
+    // As unticking Amend would: the draft saved when it was ticked goes back in the fields.
+    dispatchComposer({ type: "amendOff", current: { message: commitMessage, description: commitDescription } });
+    createPrFor = null;
+    conflictWatch = { kind: "off" };
+    dismissedConflictKey = "";
+    baseBranchFor = { root: "", branch: "", base: null };
+    rebaseOpen = false;
+    cleanupOpen = false;
+    repoSettingsTab = null;
+    diffContext = "worktree";
+    commitFilePath = "";
+    fileViewMode = "diff";
+    selectedHunk = 0;
+    selectedLines = new Set();
+    explanation = null;
+    lastFetchAt = null;
+    detailGuard.invalidate();
+    commitDetailBusy = false;
+    fileGuard.invalidate();
+    auxGuard.invalidate();
   }
 
   // Commit messages are typed verbatim: without this the macOS web view turns
   // "--" into an em dash and straight quotes into curly ones.
   const plainText: Record<string, string> = { spellcheck: "false", autocorrect: "off", autocapitalize: "off" };
 
-  async function openRepositoryPath(path: string, silent = false): Promise<boolean> {
-    busy = true;
-    error = "";
-    notice = "";
-    try {
-      state = await setRepositoryPath(path);
-      commits = await loadFreshGraph();
-      selectedFile = null;
-      selectedDiff = null;
-      await selectCommit(cleanHeadCommit(state, commits));
-      centerMode = "graph";
-      syncRepoTab(state.root, state.root.split("/").filter(Boolean).at(-1) ?? "repo");
-      if (!silent) notice = `Opened ${state.root}`;
-      return true;
-    } catch (err) {
-      error = String(err);
-      return false;
-    } finally {
-      busy = false;
+  /** `failurePrefix` is put before the error shown when the open fails. */
+  async function openRepositoryPath(path: string, silent = false, failurePrefix = ""): Promise<boolean> {
+    return (await requestOpen(path, silent, failurePrefix)) === "opened";
+  }
+
+  function requestOpen(path: string, silent = false, failurePrefix = ""): Promise<OpenOutcome> {
+    // A running mutation acts on the current repository; switching under it is refused.
+    if (mutating) {
+      notice = SWITCH_REFUSED;
+      return Promise.resolve("refused");
     }
+    return queueOpen(async (epoch) => {
+      beginOp();
+      notice = "";
+      try {
+        const next = await setRepositoryPath(path);
+        if (epoch !== repoEpoch) return "superseded";
+        if (!(await showRepository(next, epoch))) return "superseded";
+        if (!silent) notice = `Opened ${next.root}`;
+        return "opened";
+      } catch (err) {
+        if (epoch !== repoEpoch) return "superseded";
+        error = `${failurePrefix}${String(err)}`;
+        await resyncAfterFailedOpen(epoch);
+        return "failed";
+      } finally {
+        endOp();
+      }
+    });
   }
 
   function sortFiles(files: FileStatus[]) {
@@ -1131,19 +1486,27 @@
 
   async function loadFileAuxiliary(file = selectedFile) {
     if (!file) return;
-    busy = true;
-    error = "";
+    const current = beginLoad(auxGuard);
+    beginOp();
     try {
-      if (fileViewMode === "file") fileText = await getFileContent(file.path, file.group === "staged");
-      if (fileViewMode === "blame") blameLines = await getBlameLines(file.path);
-      if (fileViewMode === "history") historyEntries = await getFileHistoryEntries(file.path);
+      if (fileViewMode === "file") {
+        const text = await getFileContent(file.path, file.group === "staged");
+        if (current()) fileText = text;
+      }
+      if (fileViewMode === "blame") {
+        const lines = await getBlameLines(file.path);
+        if (current()) blameLines = lines;
+      }
+      if (fileViewMode === "history") {
+        const entries = await getFileHistoryEntries(file.path);
+        if (current()) historyEntries = entries;
+      }
     } catch (err) {
-      fileText = "";
-      blameLines = [];
-      historyEntries = [];
+      if (!current()) return;
+      clearFileAuxiliary();
       error = String(err);
     } finally {
-      busy = false;
+      endOp();
     }
   }
 
@@ -1436,14 +1799,15 @@
   }
 
   async function removeWorktree(worktree: Worktree) {
+    if (mutating || switching > 0) return;
     if (
       settings.confirmRisky &&
       !confirm(`Remove the worktree at ${worktree.path}? Its checkout directory will be deleted.`)
     ) {
       return;
     }
-    busy = true;
-    error = "";
+    mutating = true;
+    beginOp();
     notice = "";
     try {
       let result = await runGitAction({ kind: "worktreeRemove", path: worktree.path });
@@ -1462,14 +1826,17 @@
     } catch (err) {
       error = String(err);
     } finally {
-      busy = false;
+      // Refresh inside the operation, so it does not clear the failure above.
+      await refresh();
+      mutating = false;
+      endOp();
     }
-    await refresh();
   }
 
   async function deleteBranch(name: string) {
-    busy = true;
-    error = "";
+    if (mutating || switching > 0) return;
+    mutating = true;
+    beginOp();
     notice = "";
     let action: GitAction = { kind: "deleteBranch", branch: name };
     let before: RepositoryState | null = null;
@@ -1493,7 +1860,8 @@
     } catch (err) {
       error = String(err);
     } finally {
-      busy = false;
+      mutating = false;
+      endOp();
     }
     // refresh() clears `error`, which used to swallow a failed delete's message.
     const failure = error;
@@ -1505,7 +1873,7 @@
   // post-merge: open RebasePanel in plain mode
   function rebaseOnto(target: string) {
     if (settings.confirmRisky && !confirm(`Rebase ${currentBranch} onto ${target}?`)) return;
-    void execute({ kind: "rebase", target }, `Rebase onto ${target}`);
+    void execute({ kind: "rebase", target }, `Rebase onto ${target}`, { confirmed: true });
   }
 
   async function copyHash(hash: string) {
@@ -1538,6 +1906,14 @@
     selectedLines = new Set();
     lastPickedLine = null;
   }
+  // Lines are picked in the unified view only; switching to split drops the pick.
+  $: if (splitDiff) clearLineSelection();
+
+  function clearLineSelection() {
+    if (selectedLines.size === 0 && lastPickedLine === null) return;
+    selectedLines = new Set();
+    lastPickedLine = null;
+  }
 
   function toggleLine(line: number, extend: boolean) {
     const next = new Set(selectedLines);
@@ -1551,13 +1927,14 @@
   }
 
   async function applySelectedLines(mode: "stage" | "unstage" | "discard") {
+    if (mutating || switching > 0) return;
     if (!selectedFile || !selectedDiff || selectedLines.size === 0) return;
     const count = selectedLines.size;
     if (mode === "discard" && settings.confirmRisky && !confirm(`Discard ${count} selected line${count === 1 ? "" : "s"}? This cannot be undone.`)) return;
     const patch = buildLinePatch(selectedDiff.diff, selectedLines, mode !== "stage");
     if (!patch) return;
-    busy = true;
-    error = "";
+    mutating = true;
+    beginOp();
     notice = "";
     try {
       const result = await applyHunk(patch, mode);
@@ -1572,7 +1949,8 @@
     } catch (err) {
       error = String(err);
     } finally {
-      busy = false;
+      mutating = false;
+      endOp();
     }
   }
 
@@ -1601,15 +1979,15 @@
   }
 
   async function applySelectedHunk(mode: "stage" | "unstage" | "discard") {
-    if (!selectedFile) return;
+    if (mutating || switching > 0 || !selectedFile) return;
     if (mode === "discard" && settings.confirmRisky && !confirm("Discard hunk? This cannot be undone.")) return;
     const patch = selectedHunkPatch();
     if (!patch.trim()) {
       error = "No hunk selected";
       return;
     }
-    busy = true;
-    error = "";
+    mutating = true;
+    beginOp();
     notice = "";
     try {
       const result = await applyHunk(patch, mode);
@@ -1620,12 +1998,15 @@
     } catch (err) {
       error = String(err);
     } finally {
-      busy = false;
+      mutating = false;
+      endOp();
     }
   }
 
   // ---- GitHub pull requests and issues ----
-  let knownPrs: PullRequest[] = [];
+  // Pull requests last listed, for the repository they were listed in.
+  let prCache: { root: string; prs: PullRequest[] } | null = null;
+  $: knownPrs = prCache && prCache.root === state?.root ? prCache.prs : [];
   let createPrFor: { head: string; base: string } | null = null;
   $: githubRemote = !!state && Object.values(state.remoteUrls ?? {}).some((url) => isGithubUrl(url));
 
@@ -1652,15 +2033,17 @@
   }
 
   async function checkoutPr(pr: PullRequest) {
-    busy = true;
-    error = "";
+    if (mutating || switching > 0) return;
+    mutating = true;
+    beginOp();
     try {
       await ghPrCheckout(pr.number);
       notice = `Checked out #${pr.number}`;
     } catch (err) {
       error = String(err);
     } finally {
-      busy = false;
+      mutating = false;
+      endOp();
     }
     const failure = error;
     await refresh();
@@ -1690,14 +2073,17 @@
         return;
       }
       if (!confirm(`Upload this patch as a secret GitHub gist? Anyone with the link can read it.`)) return;
-      busy = true;
-      const url = await sharePatch(text, name, description);
-      await navigator.clipboard.writeText(url).catch(() => {});
-      notice = `Shared: ${url} (link copied)`;
+      // Begin only once the upload starts, so the early returns above never end an operation.
+      beginOp();
+      try {
+        const url = await sharePatch(text, name, description);
+        await navigator.clipboard.writeText(url).catch(() => {});
+        notice = `Shared: ${url} (link copied)`;
+      } finally {
+        endOp();
+      }
     } catch (err) {
       error = String(err);
-    } finally {
-      busy = false;
     }
   }
 
@@ -1714,10 +2100,12 @@
   // ---- AI (Claude API) ----
   let aiInfo: AiStatus | null = null;
   let aiKeyDraft = "";
-  let aiWorking = "";
+  // The one AI request running, and what it is for.
+  let aiWorking: null | { kind: "commit" } | { kind: "explain"; hash: string } | { kind: "conflicts"; path: string } = null;
   let explanation: { hash: string; value: CommitExplanation } | null = null;
   $: aiReady = settings.aiEnabled && !!aiInfo?.hasKey;
-  $: if (settings.aiEnabled && !aiInfo) void loadAiStatus();
+  // Ticking AI on in the Settings draft shows the key status before Save.
+  $: if ((settings.aiEnabled || settingsDraft?.aiEnabled) && !aiInfo) void loadAiStatus();
 
   async function loadAiStatus() {
     aiInfo = await aiStatus().catch(() => null);
@@ -1736,29 +2124,32 @@
 
   function requireAi(): boolean {
     if (aiReady) return true;
-    settingsOpen = true;
+    openSettings();
     error = settings.aiEnabled ? "Add a Claude API key in Settings › AI first." : "Turn on AI features in Settings › AI first.";
     return false;
   }
 
   async function writeCommitMessageWithAi() {
     if (!requireAi() || aiWorking) return;
-    aiWorking = "commit";
+    aiWorking = { kind: "commit" };
     error = "";
+    const epoch = repoEpoch;
     try {
       const suggestion = await aiCommitMessage(settings.aiModel || null);
+      // Written from another repository's staged changes.
+      if (epoch !== repoEpoch) return;
       commitMessage = suggestion.subject;
       commitDescription = suggestion.body;
     } catch (err) {
       error = String(err);
     } finally {
-      aiWorking = "";
+      aiWorking = null;
     }
   }
 
   async function explainCommit(hash: string) {
     if (!requireAi() || aiWorking) return;
-    aiWorking = "explain";
+    aiWorking = { kind: "explain", hash };
     error = "";
     try {
       if (selectedCommit?.hash !== hash) await showCommitByHash(hash);
@@ -1766,7 +2157,7 @@
     } catch (err) {
       error = String(err);
     } finally {
-      aiWorking = "";
+      aiWorking = null;
     }
   }
 
@@ -1775,10 +2166,14 @@
     const regions = conflictSegments.flatMap((segment) =>
       segment.kind === "conflict" ? [{ index: segment.index, ours: segment.ours, theirs: segment.theirs, base: segment.base }] : [],
     );
-    aiWorking = "conflicts";
+    // The proposal applies only to the file and regions it was asked about.
+    const path = conflict.path;
+    const segmentCount = conflictSegments.length;
+    aiWorking = { kind: "conflicts", path: conflict.path };
     error = "";
     try {
-      const proposal = await aiResolveConflicts(conflict.path, conflict.working, regions, settings.aiModel || null);
+      const proposal = await aiResolveConflicts(path, conflict.working, regions, settings.aiModel || null);
+      if (conflict?.path !== path || conflictSegments.length !== segmentCount) return;
       for (const item of proposal.resolutions) {
         conflictChoices = { ...conflictChoices, [item.index]: { text: item.resolution, confidence: item.confidence, explanation: item.explanation } };
       }
@@ -1788,7 +2183,7 @@
     } catch (err) {
       error = String(err);
     } finally {
-      aiWorking = "";
+      aiWorking = null;
     }
   }
 
@@ -1881,12 +2276,13 @@
   }
 
   async function applyPatchText(text: string, origin: string) {
+    if (mutating || switching > 0) return;
     if (!text.trim()) {
       error = `${origin} is empty`;
       return;
     }
-    busy = true;
-    error = "";
+    mutating = true;
+    beginOp();
     try {
       const result = await applyPatch(text);
       const failure = result.ok ? "" : result.stderr || result.stdout || "The patch did not apply";
@@ -1896,7 +2292,8 @@
     } catch (err) {
       error = String(err);
     } finally {
-      busy = false;
+      mutating = false;
+      endOp();
     }
   }
 
@@ -2080,7 +2477,7 @@
     const items: MenuItem[] = [];
     if (file.group === "conflicted") {
       items.push(
-        { label: "Resolve in kGit", run: () => openConflict(file) },
+        { label: "Resolve in kGit", run: () => openFile(file) },
         { label: "Open in external merge tool", run: () => externalTool("merge", path) },
         { label: "Mark resolved", run: () => execute({ kind: "markResolved", path }, `Resolve ${path}`) },
         sep,
@@ -2209,18 +2606,33 @@
 
   // ---- command palette and quick open ----
   let paletteMode: "commands" | "files" | null = null;
-  let paletteFiles: string[] = [];
+  let paletteFiles: Resource<string[]> = idle;
+  const paletteFilesGuard = latestGuard();
   let shortcutsOpen = false;
+
+  // Overlays that own their own keys (contract P): while one is open App handles no key at all.
+  $: selfKeyedOverlay = !!(paletteMode || menuState || cloneOpen || cleanupOpen || rebaseOpen || repoSettingsTab || createPrFor);
+  // Anything modal at all.
+  $: overlayOpen = selfKeyedOverlay || settingsDraft !== null || shortcutsOpen || conflict !== null;
 
   async function openQuickOpen() {
     if (!state) return;
-    paletteFiles = [];
     paletteMode = "files";
+    const current = beginLoad(paletteFilesGuard);
+    paletteFiles = { status: "loading" };
     try {
-      paletteFiles = await listFiles();
+      const files = await listFiles();
+      if (current()) paletteFiles = { status: "ready", data: files };
     } catch (err) {
-      error = String(err);
+      if (current()) paletteFiles = { status: "error", error: String(err) };
     }
+  }
+
+  function quickOpenPlaceholder(files: Resource<string[]>): string {
+    if (files.status === "error") return `Couldn't list files: ${files.error}`;
+    if (files.status !== "ready") return "Loading files…";
+    if (files.data.length === 0) return "No files in this repository";
+    return `Find a file (${files.data.length}) to see its history`;
   }
 
   function openPathInMode(path: string, mode: "history" | "blame" | "file") {
@@ -2228,7 +2640,7 @@
     void openFileInMode(changed ?? { path, index: ".", worktree: ".", group: "unstaged" }, mode);
   }
 
-  $: fileItems = paletteFiles.map(
+  $: fileItems = (dataOf(paletteFiles) ?? []).map(
     (path): PaletteItem => ({ id: `file:${path}`, group: "Files", title: path, subtitle: "history", run: () => openPathInMode(path, "history") }),
   );
 
@@ -2335,7 +2747,7 @@
     add("View", "Zoom out", () => setZoom(prefs.zoom - 0.1), "⌘-");
     add("View", "Reset zoom", () => setZoom(1), "⌘0");
     add("Help", "Keyboard shortcuts", () => (shortcutsOpen = true), "⌘/");
-    add("Help", "Settings", () => (settingsOpen = true), "⌘,");
+    add("Help", "Settings", openSettings, "⌘,");
     items.push(...extraPaletteItems(repo));
     return items;
   }
@@ -2352,23 +2764,29 @@
     if (mod && !event.altKey && (key === "k" && !event.shiftKey || key === "p" && event.shiftKey)) return run(() => (paletteMode = "commands"));
     if (mod && !event.altKey && !event.shiftKey && key === "p") return run(openQuickOpen);
     if (mod && key === "/") return run(() => (shortcutsOpen = true));
-    if (mod && key === ",") return run(() => (settingsOpen = true));
+    if (mod && key === ",") return run(openSettings);
     if (mod && !event.shiftKey && (key === "=" || key === "+")) return run(() => setZoom(settings.zoom + 0.1));
     if (mod && !event.shiftKey && key === "-") return run(() => setZoom(settings.zoom - 0.1));
     if (mod && !event.shiftKey && key === "0") return run(() => setZoom(1));
     if (mod && !event.shiftKey && !event.altKey && key === "j") return run(() => togglePanel("showLeftPanel"));
     if (mod && !event.shiftKey && !event.altKey && key === "l") return run(() => togglePanel("showRightPanel"));
-    if (mod && event.shiftKey && key === "t") return run(reopenClosedTab);
+    // Leaving the repository under an open merge editor would strand its edits.
+    const tabsLocked = conflict !== null;
+    if (mod && event.shiftKey && key === "t") return tabsLocked ? false : run(reopenClosedTab);
     if (mod && !event.shiftKey && key === "w") {
+      // Consumed even when locked: the native menu maps ⌘W to closing the window.
+      if (tabsLocked) return run(() => {});
       const tab = tabs.find((item) => item.id === activeTabId);
       return tab && tab.kind === "repo" ? run(() => closeTab(tab)) : false;
     }
     if (event.ctrlKey && event.key === "Tab") {
+      if (tabsLocked) return false;
       const index = tabs.findIndex((tab) => tab.id === activeTabId);
       const next = tabs[(index + (event.shiftKey ? -1 : 1) + tabs.length) % tabs.length];
       return next ? run(() => switchToTab(next)) : false;
     }
     if (mod && /^Digit[1-9]$/.test(event.code)) {
+      if (tabsLocked) return false;
       const index = Number(event.code.slice(5)) - 1;
       if (event.altKey) {
         const favorite = favoriteRepos[index];
@@ -2383,7 +2801,7 @@
     if (mod && !event.shiftKey && key === "b" && !typing) return run(createBranchFromToolbar);
     if (mod && event.shiftKey && key === "s") return run(() => execute({ kind: "stage", path: "." }, "Stage all changes"));
     if (mod && event.shiftKey && key === "u") return run(() => execute({ kind: "unstage", path: "." }, "Unstage all changes"));
-    if (mod && event.shiftKey && key === "l") return run(() => execute({ kind: settings.pullMode }, "Pull"));
+    if (mod && event.shiftKey && key === "l") return run(() => execute({ kind: pullKindOf(settings.pullMode) }, "Pull"));
     if (mod && event.shiftKey && key === "k") return run(() => execute({ kind: "push" }, "Push"));
     if (mod && event.altKey && event.code === "KeyL") return run(() => execute({ kind: "fetchAll" }, "Fetch all remotes"));
     if (!typing && !mod && centerMode === "graph" && (key === "arrowdown" || key === "j")) return run(() => moveGraphSelection(1));
@@ -2393,15 +2811,14 @@
 
   async function openRepoTerminal() {
     actionsOpen = false;
-    busy = true;
-    error = "";
+    beginOp();
     try {
       const result = settings.terminalApp.trim() && !isDemo ? await openExternal(settings.terminalApp.trim()) : await openTerminal();
       if (!result.ok) error = result.stderr || "Unable to open terminal";
     } catch (err) {
       error = String(err);
     } finally {
-      busy = false;
+      endOp();
     }
   }
 
@@ -2434,11 +2851,10 @@
     await initClonePath();
     const last = recentRepos[0];
     if (isDemo) await refresh();
-    else if (last && (await openRepositoryPath(last.path, true))) return;
+    else if (last && (await openRepositoryPath(last.path, true, `Couldn't reopen ${last.path}: `))) return;
     else {
       // A last repository that was moved or deleted lands on the launchpad,
       // not on an empty repository view.
-      if (last) error = `Couldn't reopen ${last.path}: ${error}`;
       activeTabId = "launchpad";
       centerMode = "launchpad";
     }
@@ -2451,23 +2867,34 @@
 <svelte:window
   on:focus={onWindowFocus}
   on:keydown={(event) => {
-    if (event.key === "Escape") {
-      settingsOpen = false;
-      actionsOpen = false;
-      pullMenuOpen = false;
-      branchMenuOpen = false;
-      shortcutsOpen = false;
+    // ⌘W under a dialog or the merge editor does nothing, but is still consumed: left to
+    // the native menu it closes the only window, and the work in the dialog with it.
+    if (overlayOpen && (event.metaKey || event.ctrlKey) && !event.shiftKey && event.key.toLowerCase() === "w") {
+      event.preventDefault();
+      return;
     }
+    if (selfKeyedOverlay) return;
+    // Escape closes the topmost App-owned layer only.
+    if (event.key === "Escape") {
+      if (event.defaultPrevented) return;
+      if (actionsOpen || pullMenuOpen || branchMenuOpen) openDropdown(null);
+      else if (shortcutsOpen) shortcutsOpen = false;
+      else if (settingsDraft !== null) settingsDraft = null;
+      else return;
+      event.preventDefault();
+      return;
+    }
+    // No global shortcut runs under an App-owned modal.
+    if (settingsDraft !== null || shortcutsOpen) return;
     // ⌘Z / ⇧⌘Z (or ⌘Y) undo and redo git actions, but never while typing,
     // where they belong to the text field.
     const typing =
       event.target instanceof HTMLElement &&
       (event.target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(event.target.tagName));
-    if (paletteMode || menuState || repoSettingsTab) return;
     if (handleShortcut(event, typing)) return;
     const key = event.key.toLowerCase();
     if ((event.metaKey || event.ctrlKey) && !event.altKey && !typing && (key === "z" || key === "y")) {
-      if (centerMode !== "launchpad" && !settingsOpen && !conflict) {
+      if (centerMode !== "launchpad" && !conflict) {
         event.preventDefault();
         void replay(key === "z" && !event.shiftKey ? "undo" : "redo");
       }
@@ -2521,7 +2948,7 @@
     </nav>
     <div class="account-strip" data-tauri-drag-region>
       <button title="Notifications" on:click={() => (notice = "No notifications")}>◔</button>
-      <button title="Settings" on:click={() => (settingsOpen = true)}>⚙</button>
+      <button title="Settings" on:click={openSettings}>⚙</button>
       <strong data-tauri-drag-region>{accountName}</strong>
     </div>
   </header>
@@ -2540,11 +2967,7 @@
             aria-haspopup="menu"
             aria-expanded={branchMenuOpen}
             class:active={branchMenuOpen}
-            on:click={() => {
-              actionsOpen = false;
-              pullMenuOpen = false;
-              branchMenuOpen = !branchMenuOpen;
-            }}
+            on:click={() => openDropdown(branchMenuOpen ? null : "branch")}
             disabled={busy}
           >
             <span>branch</span>
@@ -2571,20 +2994,20 @@
         </div>
       </div>
       <div class="top-actions">
-        <button title={undoItem ? `Undo ${undoItem.entry.label} (⌘Z)` : "Nothing to undo"} on:click={() => replay("undo")} disabled={busy || !undoItem}>
+        <button title={undoItem ? `Undo ${undoItem.entry.label} (⌘Z)` : "Nothing to undo"} on:click={() => replay("undo")} disabled={busy || !undoItem || !state || canApply(undoItem, state) === "operation"}>
           <svg class="toolbar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" /><path d="M3 3v5h5" /></svg>
           <span>Undo</span>
         </button>
-        <button title={redoItem ? `Redo ${redoItem.entry.label} (⇧⌘Z)` : "Nothing to redo"} on:click={() => replay("redo")} disabled={busy || !redoItem}>
+        <button title={redoItem ? `Redo ${redoItem.entry.label} (⇧⌘Z)` : "Nothing to redo"} on:click={() => replay("redo")} disabled={busy || !redoItem || !state || canApply(redoItem, state) === "operation"}>
           <svg class="toolbar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" /><path d="M21 3v5h-5" /></svg>
           <span>Redo</span>
         </button>
         <div class="pull-split">
-          <button title={pullOptions.find((option) => option.kind === settings.pullMode)?.label ?? "Pull"} on:click={() => execute({ kind: settings.pullMode }, "Pull")} disabled={busy}>
+          <button title={pullOptions.find((option) => option.kind === settings.pullMode)?.label ?? "Pull"} on:click={() => execute({ kind: pullKindOf(settings.pullMode) }, "Pull")} disabled={busy}>
             <svg class="toolbar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v13" /><path d="m6 10 6 6 6-6" /><path d="M5 21h14" /></svg>
             <span>Pull</span>
           </button>
-          <button class="pull-caret" title="Pull options" aria-haspopup="menu" class:active={pullMenuOpen} on:click={() => (pullMenuOpen = !pullMenuOpen)} disabled={busy}>
+          <button class="pull-caret" title="Pull options" aria-haspopup="menu" class:active={pullMenuOpen} on:click={() => openDropdown(pullMenuOpen ? null : "pull")} disabled={busy}>
             <svg class="caret-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M5 9h14l-7 8z" /></svg>
           </button>
           {#if pullMenuOpen}
@@ -2628,7 +3051,7 @@
         </button>
       </div>
       <div class="search-actions">
-        <button title="Actions" class:active={actionsOpen} on:click={() => (actionsOpen = !actionsOpen)}>
+        <button title="Actions" class:active={actionsOpen} on:click={() => openDropdown(actionsOpen ? null : "actions")}>
           <svg class="toolbar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14" /><line x1="4" y1="10" x2="4" y2="3" /><line x1="12" y1="21" x2="12" y2="12" /><line x1="12" y1="8" x2="12" y2="3" /><line x1="20" y1="21" x2="20" y2="16" /><line x1="20" y1="12" x2="20" y2="3" /><line x1="1" y1="14" x2="7" y2="14" /><line x1="9" y1="8" x2="15" y2="8" /><line x1="17" y1="16" x2="23" y2="16" /></svg>
           <span>Actions</span>
         </button>
@@ -2955,22 +3378,39 @@
         </div>
       </div>
     {/if}
-    {#if state?.merging || state?.rebasing}
+    {#if op.kind !== "none"}
       <div class="message conflict-banner">
         <span>
-          {state.merging ? "Merge" : "Rebase"} in progress
+          {opLabel(op)} in progress
           {#if conflicted.length}· {conflicted.length} conflicted {conflicted.length === 1 ? "file" : "files"} to resolve{/if}
         </span>
         <div class="banner-actions">
           <button
-            on:click={() => execute({ kind: state?.merging ? "mergeContinue" : "rebaseContinue" }, "Continue")}
-            disabled={busy || conflicted.length > 0}
+            on:click={() => {
+              const action = continueAction(op);
+              if (action) void execute(action, "Continue");
+            }}
+            disabled={busy || !canContinue(op)}
           >
             Continue
           </button>
+          {#if skipAction(op)}
+            <button
+              on:click={() => {
+                const action = skipAction(op);
+                if (action) void execute(action, "Skip commit");
+              }}
+              disabled={busy}
+            >
+              Skip commit
+            </button>
+          {/if}
           <button
             class="danger"
-            on:click={() => execute({ kind: state?.merging ? "mergeAbort" : "rebaseAbort" }, "Abort")}
+            on:click={() => {
+              const action = abortAction(op);
+              if (action) void execute(action, "Abort");
+            }}
             disabled={busy}
           >
             Abort
@@ -2987,7 +3427,7 @@
         <div class="banner-actions">
           <button on:click={() => execute({ kind: "merge", target: warning.target }, `Merge ${warning.target}`)} disabled={busy}>Merge now</button>
           <button on:click={() => rebaseOnto(warning.target)} disabled={busy}>Rebase now</button>
-          <button title="Hide until something changes" on:click={() => (dismissedConflictKey = conflictKey)}>Dismiss</button>
+          <button title="Hide until something changes" on:click={dismissConflictWarnings}>Dismiss</button>
         </div>
       </div>
     {/each}
@@ -3061,7 +3501,7 @@
           onCheckout={(pr) => void checkoutPr(pr)}
           onBranchFromIssue={(issue) => void branchFromIssue(issue)}
           onCreatePr={() => openCreatePr()}
-          onLoaded={(prs) => (knownPrs = prs)}
+          onLoaded={(prs) => (prCache = state ? { root: state.root, prs } : null)}
           onClose={closeFileView}
         />
       {/await}
@@ -3084,6 +3524,7 @@
           branches={state?.branches ?? []}
           remoteBranches={state?.remoteBranches ?? []}
           tags={state?.tags ?? []}
+          escapeEnabled={!overlayOpen}
           onClose={closeFileView}
         />
       {/await}
@@ -3146,15 +3587,16 @@
           </div>
         </div>
 
+        {#if fileViewMode === "diff"}
         <div class="hunk-toolbar">
           <span class="hunk-count">{hunkRows.length ? `Hunk ${selectedHunk + 1} of ${hunkRows.length}` : "No hunks"}</span>
-          <button class="danger" on:click={() => applySelectedHunk("discard")} disabled={hunkRows.length === 0}>
+          <button class="danger" on:click={() => applySelectedHunk("discard")} disabled={busy || hunkRows.length === 0}>
             Discard Hunk
           </button>
           <button
             class="stage-file"
             on:click={() => applySelectedHunk(selectedFile?.group === "staged" ? "unstage" : "stage")}
-            disabled={hunkRows.length === 0}
+            disabled={busy || hunkRows.length === 0}
           >
             {selectedFile.group === "staged" ? "Unstage Hunk" : "Stage Hunk"}
           </button>
@@ -3173,6 +3615,7 @@
             {/if}
           </div>
         </div>
+        {/if}
 
         {#if fileViewMode === "diff" && selectedDiff?.diff}
           <DiffTable
@@ -3199,7 +3642,7 @@
         <span>Graph</span>
         <span>
           Commit Message
-          <button class="graph-settings" title="Settings" on:click={() => (settingsOpen = true)}>⚙</button>
+          <button class="graph-settings" title="Settings" on:click={openSettings}>⚙</button>
         </span>
       </div>
       <div class="graph-scroll" bind:this={graphScroller} bind:clientHeight={graphViewport} on:scroll={onGraphScroll}>
@@ -3338,7 +3781,11 @@
           <p class="empty centered">{searchOpen && searchQuery.trim() ? "No commits match the search" : "No commits yet"}</p>
         {/each}
         <div class="graph-pad" style={`height:${graphWindow.padBottom}px`} aria-hidden="true"></div>
-        {#if loadingMore}<p class="empty centered graph-loading">Loading more history…</p>{/if}
+        {#if paging.kind === "loading"}
+          <p class="empty centered graph-loading">Loading more history…</p>
+        {:else if paging.kind === "failed"}
+          <p class="empty centered graph-loading" title={paging.message}>Couldn't load more commits — <button on:click={retryLoadMore}>Retry</button></p>
+        {/if}
       </div>
     {/if}
   </section>
@@ -3408,7 +3855,7 @@
                   {#if explanation.value.details.length}<ul>{#each explanation.value.details as line}<li>{line}</li>{/each}</ul>{/if}
                   {#if explanation.value.risks.length}<ul>{#each explanation.value.risks as line}<li class="risk">⚠ {line}</li>{/each}</ul>{/if}
                 </div>
-              {:else if aiWorking === "explain"}
+              {:else if aiWorking?.kind === "explain" && aiWorking.hash === commitDetail.hash}
                 <p class="hint">✦ Explaining…</p>
               {/if}
               {#if coAuthors.length}
@@ -3544,7 +3991,7 @@
             </button>
           </div>
           {#if unstagedOpen}
-            <FileGroup title="Conflicted" files={visibleUnstaged.filter((file) => file.group === "conflicted")} open={openConflict} action={fileAction} menu={fileMenu} tree={rightTab === "tree"} hideWhenEmpty />
+            <FileGroup title="Conflicted" files={visibleUnstaged.filter((file) => file.group === "conflicted")} open={openFile} action={fileAction} menu={fileMenu} tree={rightTab === "tree"} hideWhenEmpty />
             <FileGroup title="Unstaged" files={visibleUnstaged.filter((file) => file.group === "unstaged")} open={openFile} action={fileAction} menu={fileMenu} selectedPath={selectedFile?.path} tree={rightTab === "tree"} hideWhenEmpty={untracked.length + conflicted.length > 0} />
             <FileGroup title="Untracked" files={visibleUnstaged.filter((file) => file.group === "untracked")} open={openFile} action={fileAction} menu={fileMenu} selectedPath={selectedFile?.path} tree={rightTab === "tree"} hideWhenEmpty />
           {/if}
@@ -3578,7 +4025,7 @@
           </label>
           {#if settings.aiEnabled}
             <button class="ai-button" title="Write the message from the staged diff with Claude" on:click={writeCommitMessageWithAi} disabled={busy || !!aiWorking || staged.length === 0}>
-              {aiWorking === "commit" ? "Writing…" : "✦ Write message with AI"}
+              {aiWorking?.kind === "commit" ? "Writing…" : "✦ Write message with AI"}
             </button>
           {/if}
           <div class="commit-box">
@@ -3592,7 +4039,7 @@
                 on:keydown={(event) => {
                   if ((event.metaKey || event.ctrlKey) && event.key === "Enter" && commitMessage.trim()) {
                     event.preventDefault();
-                    void commitChanges();
+                    if (!event.repeat && !commitBlocked()) void commitChanges();
                   }
                 }}
               />
@@ -3606,7 +4053,7 @@
               on:keydown={(event) => {
                 if ((event.metaKey || event.ctrlKey) && event.key === "Enter" && commitMessage.trim()) {
                   event.preventDefault();
-                  void commitChanges();
+                  if (!event.repeat && !commitBlocked()) void commitChanges();
                 }
               }}
             ></textarea>
@@ -3644,7 +4091,7 @@
           <button
             class="commit-button"
             on:click={commitChanges}
-            disabled={busy || amendLoading || !commitMessage.trim() || (!amendCommit && staged.length === 0)}
+            disabled={busy || !canCommit(amend) || !commitMessage.trim() || (!amendCommit && staged.length === 0)}
           >
             {commitMessage.trim() ? (amendCommit ? "Amend Previous Commit" : "Commit Staged Changes") : "-o- Type a Message to Commit"}
           </button>
@@ -3680,12 +4127,12 @@
           <button on:click={() => useVersion(conflict?.theirs)}>Use Theirs</button>
           <button on:click={() => useVersion(conflict?.base)}>Use Base</button>
           {#if settings.aiEnabled}
-            <button class="ai-button" on:click={resolveConflictsWithAi} disabled={busy || !!aiWorking}>{aiWorking === "conflicts" ? "Resolving…" : "✦ Auto-resolve with AI"}</button>
+            <button class="ai-button" on:click={resolveConflictsWithAi} disabled={busy || !!aiWorking}>{aiWorking?.kind === "conflicts" && aiWorking.path === conflict.path ? "Resolving…" : "✦ Auto-resolve with AI"}</button>
           {/if}
           <button title="Open in the configured git mergetool" on:click={() => conflict && externalTool("merge", conflict.path)}>External Tool</button>
           <button on:click={saveResolution} disabled={busy}>Save Resolution</button>
           <button class="stage-file" on:click={saveAndMarkResolved} disabled={busy}>Save &amp; Mark Resolved</button>
-          <button title="Close merge editor" on:click={() => (conflict = null)}>×</button>
+          <button title="Close merge editor" on:click={() => closeMergeEditor()}>×</button>
         </div>
       </div>
       <ConflictRegions segments={conflictSegments} choices={conflictChoices} onChoose={chooseConflict} />
@@ -3716,81 +4163,75 @@
     {/await}
   {/if}
 
-  {#if settingsOpen}
+  {#if settingsDraft}
     <div
       class="modal-backdrop"
       role="presentation"
-      on:click={(event) => event.target === event.currentTarget && (settingsOpen = false)}
+      on:click={(event) => event.target === event.currentTarget && (settingsDraft = null)}
     >
       <div class="modal" role="dialog" aria-label="Settings" tabindex="-1">
         <div class="panel-title">
           <h1>Settings</h1>
-          <button title="Close settings" on:click={() => (settingsOpen = false)}>×</button>
+          <button title="Close settings" on:click={() => (settingsDraft = null)}>×</button>
         </div>
         <div class="modal-body">
           <label class="checkbox">
-            <input type="checkbox" bind:checked={settings.confirmRisky} />
+            <input type="checkbox" bind:checked={settingsDraft.confirmRisky} />
             Confirm destructive actions (discard, reset, force push, drop stash, remove worktree, delete branches)
           </label>
           <div class="field">
             <label for="settings-clone-path">Default clone / create directory</label>
-            <input id="settings-clone-path" bind:value={settings.clonePath} placeholder="~/dev" />
+            <input id="settings-clone-path" bind:value={settingsDraft.clonePath} placeholder="~/dev" />
           </div>
           <div class="field">
             <label for="settings-graph-limit">Commits per graph page (25–5000; more load as you scroll)</label>
-            <input id="settings-graph-limit" type="number" min="25" max="5000" bind:value={settings.graphLimit} />
+            <input id="settings-graph-limit" type="number" min="25" max="5000" bind:value={settingsDraft.graphLimit} />
           </div>
           <div class="field">
             <label for="settings-auto-fetch">Auto-fetch every N minutes (0 = off)</label>
-            <input id="settings-auto-fetch" type="number" min="0" max="1440" bind:value={settings.autoFetchMinutes} />
+            <input id="settings-auto-fetch" type="number" min="0" max="1440" bind:value={settingsDraft.autoFetchMinutes} />
           </div>
           <label class="checkbox">
-            <input type="checkbox" bind:checked={settings.detectConflicts} />
+            <input type="checkbox" bind:checked={settingsDraft.detectConflicts} />
             Warn when the current branch would conflict with its merge target (checked with git merge-tree; nothing is changed)
           </label>
           <label class="checkbox">
-            <input type="checkbox" bind:checked={settings.refreshOnFocus} />
+            <input type="checkbox" bind:checked={settingsDraft.refreshOnFocus} />
             Refresh when kGit regains focus (changes on disk are picked up live either way)
           </label>
           <div class="field">
             <label for="settings-stale-days">Branch cleanup: stale after (1–3650 days)</label>
-            <input id="settings-stale-days" type="number" min="1" max="3650" bind:value={settings.staleDays} />
+            <input id="settings-stale-days" type="number" min="1" max="3650" bind:value={settingsDraft.staleDays} />
           </div>
           <div class="field">
             <label for="settings-editor">External editor (application name)</label>
-            <input id="settings-editor" bind:value={settings.editorApp} placeholder="e.g. Visual Studio Code, Cursor, Zed" />
+            <input id="settings-editor" bind:value={settingsDraft.editorApp} placeholder="e.g. Visual Studio Code, Cursor, Zed" />
           </div>
           <div class="field">
             <label for="settings-terminal">External terminal (application name)</label>
-            <input id="settings-terminal" bind:value={settings.terminalApp} placeholder="Terminal, iTerm, Warp, Ghostty" />
+            <input id="settings-terminal" bind:value={settingsDraft.terminalApp} placeholder="Terminal, iTerm, Warp, Ghostty" />
           </div>
           <div class="field">
             <span class="field-label">Author profiles (apply one to a repository from Repository Settings › Identity)</span>
-            {#each settings.profiles as profile, index (profile.id)}
+            {#each settingsDraft.profiles as profile, index (profile.id)}
               <div class="profile-row">
                 <input bind:value={profile.label} placeholder="Label (Work, Personal)" aria-label="Profile label" />
                 <input bind:value={profile.name} placeholder="Name" aria-label="Author name" />
                 <input bind:value={profile.email} placeholder="Email" aria-label="Author email" />
                 <input bind:value={profile.signingKey} placeholder="Signing key (optional)" aria-label="Signing key" />
                 <label class="checkbox"><input type="checkbox" bind:checked={profile.signCommits} /> Sign</label>
-                <button class="danger" title="Delete profile" on:click={() => (settings.profiles = settings.profiles.filter((_, i) => i !== index))}>×</button>
+                <button class="danger" title="Delete profile" on:click={() => removeDraftProfile(index)}>×</button>
               </div>
             {/each}
-            <button
-              on:click={() =>
-                (settings.profiles = [
-                  ...settings.profiles,
-                  { id: crypto.randomUUID(), label: "Profile", name: state?.userName ?? "", email: state?.userEmail ?? "", signingKey: "", signingFormat: "", signCommits: false },
-                ])}
-            >Add Profile</button>
+            <button on:click={addDraftProfile}>Add Profile</button>
           </div>
           <div class="field ai-settings">
             <span class="field-label">AI (Claude)</span>
             <label class="checkbox">
-              <input type="checkbox" bind:checked={settings.aiEnabled} />
+              <input type="checkbox" bind:checked={settingsDraft.aiEnabled} />
               Turn on AI features: commit messages, commit explanations, conflict auto-resolve. Diffs and file contents you run them on are sent to the Claude API.
             </label>
-            {#if settings.aiEnabled}
+            {#if settingsDraft.aiEnabled}
               <p class="hint">
                 {#if aiInfo?.hasKey}API key: saved ({aiInfo.source === "environment" ? "from ANTHROPIC_API_KEY" : "in the keychain"}).{:else}No API key yet.{/if}
               </p>
@@ -3800,16 +4241,16 @@
                 {#if aiInfo?.source === "keychain"}<button class="danger" on:click={() => { aiKeyDraft = ""; void saveAiKey(); }}>Remove</button>{/if}
               </div>
               <label for="settings-ai-model">Model</label>
-              <input id="settings-ai-model" bind:value={settings.aiModel} placeholder="claude-opus-5-5" />
+              <input id="settings-ai-model" bind:value={settingsDraft.aiModel} placeholder="claude-opus-5-5" />
             {/if}
           </div>
           <label class="checkbox">
-            <input type="checkbox" bind:checked={settings.showAvatars} />
+            <input type="checkbox" bind:checked={settingsDraft.showAvatars} />
             Show author avatars (loaded from GitHub and Gravatar)
           </label>
         </div>
         <div class="modal-footer">
-          <button on:click={() => (settingsOpen = false)}>Cancel</button>
+          <button on:click={() => (settingsDraft = null)}>Cancel</button>
           <button class="stage-file" on:click={saveSettings}>Save Settings</button>
         </div>
       </div>
@@ -3843,7 +4284,7 @@
         onCreated={(url) => {
           createPrFor = null;
           notice = `Opened ${url}`;
-          knownPrs = [];
+          prCache = null;
         }}
       />
     {/await}
@@ -3851,7 +4292,7 @@
   {#if paletteMode === "commands"}
     <CommandPalette items={paletteCommands} placeholder="Run a command, check out a branch, open a repository…" onClose={() => (paletteMode = null)} />
   {:else if paletteMode === "files"}
-    <CommandPalette items={fileItems} placeholder={paletteFiles.length ? `Find a file (${paletteFiles.length}) to see its history` : "Loading files…"} onClose={() => (paletteMode = null)} />
+    <CommandPalette items={fileItems} placeholder={quickOpenPlaceholder(paletteFiles)} onClose={() => (paletteMode = null)} />
   {/if}
   {#if menuState}
     <ContextMenu x={menuState.x} y={menuState.y} title={menuState.title} items={menuState.items} onClose={() => (menuState = null)} />
@@ -3874,13 +4315,7 @@
   <footer class="status-bar">
     <span>⌁ {repoName}</span>
     <span>
-      {busy
-        ? "Running git command..."
-        : state?.merging
-          ? "Merge in progress"
-          : state?.rebasing
-            ? "Rebase in progress"
-            : "Ready"}
+      {busy ? "Running git command..." : op.kind !== "none" ? `${opLabel(op)} in progress` : "Ready"}
     </span>
     <span title={lastFetchAt ? `Last auto-fetch ${new Date(lastFetchAt).toLocaleTimeString()}` : "Auto-fetch has not run yet"}>
       {commits.length}{graphExhausted ? "" : "+"} commits

@@ -1,8 +1,9 @@
 <script lang="ts">
   // HEAD's reflog: every commit, checkout, reset and rebase, including
   // commits no branch points at any more, so lost work can be recovered.
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import { getReflog } from "./git";
+  import { dataOf, idle, latestLoader, type Resource } from "./resource";
   import type { ReflogEntry } from "./types";
 
   export let onSelect: (hash: string) => void;
@@ -10,24 +11,24 @@
   export let onCheckout: (hash: string) => void;
   export let onClose: () => void;
 
-  let entries: ReflogEntry[] = [];
-  let error = "";
-  let loading = true;
+  let entries: Resource<ReflogEntry[]> = idle;
   let filter = "";
 
-  $: shown = entries.filter((entry) =>
+  const loader = latestLoader(
+    () => getReflog(500),
+    (next) => (entries = next),
+  );
+
+  function load() {
+    void loader.load(undefined);
+  }
+
+  $: shown = (dataOf(entries) ?? []).filter((entry) =>
     !filter.trim() || `${entry.action} ${entry.message} ${entry.hash}`.toLowerCase().includes(filter.trim().toLowerCase()),
   );
 
-  onMount(async () => {
-    try {
-      entries = await getReflog(500);
-    } catch (err) {
-      error = String(err);
-    } finally {
-      loading = false;
-    }
-  });
+  onMount(load);
+  onDestroy(() => loader.cancel());
 </script>
 
 <div class="reflog-view">
@@ -38,10 +39,10 @@
       <button title="Close reflog" on:click={onClose}>×</button>
     </div>
   </header>
-  {#if loading}
+  {#if entries.status === "idle" || entries.status === "loading"}
     <p class="empty centered">Loading reflog…</p>
-  {:else if error}
-    <p class="empty centered">{error}</p>
+  {:else if entries.status === "error"}
+    <p class="empty centered">{entries.error} <button on:click={load}>Try again</button></p>
   {:else}
     <div class="reflog-list">
       {#each shown as entry (entry.selector)}

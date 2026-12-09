@@ -1,6 +1,8 @@
 // Pure helpers for CloneDialog. Extracted so they can be unit tested without
 // mounting the component (see gh.test.ts).
-import type { GhRepo } from "./types";
+import { assertNever } from "./exhaustive";
+import type { Resource } from "./resource";
+import type { CloneTarget, GhRepo, GhStatus } from "./types";
 
 /**
  * Derive a clone-into path from a repository URL and the user's configured
@@ -246,4 +248,138 @@ export function highlightParts(text: string, query: string): { text: string; mat
 /** GitHub avatar for a user or organization login. */
 export function ownerAvatarUrl(login: string, size = 40): string {
   return `https://avatars.githubusercontent.com/${encodeURIComponent(login)}?s=${size}`;
+}
+
+/** What a clone into the chosen folder would meet. `path` is the path as typed. */
+export type Destination =
+  | { kind: "none" }
+  | { kind: "checking"; path: string }
+  | { kind: "free"; path: string }
+  | { kind: "sameRepo"; path: string; resolvedPath: string }
+  | { kind: "otherRepo"; path: string }
+  | { kind: "occupied"; path: string }
+  | { kind: "unknown"; path: string }; // the check failed
+
+/** Pure: what a clone into `target` would meet. `resolvedPath` is `target.path` (the backend expands `~`). */
+export function classifyTarget(target: CloneTarget, typedPath: string, sourceUrl: string): Destination {
+  const path = typedPath;
+  if (!target.exists || (target.isDir && target.isEmpty)) return { kind: "free", path };
+  if (target.isRepo) {
+    return sameRemote(target.originUrl, sourceUrl)
+      ? { kind: "sameRepo", path, resolvedPath: target.path }
+      : { kind: "otherRepo", path };
+  }
+  return { kind: "occupied", path };
+}
+
+/** The destination for `path`, given the latest check (keyed by the path it was made for). */
+export function destinationFor(
+  path: string,
+  check: { path: string; result: Resource<CloneTarget> },
+  sourceUrl: string,
+): Destination {
+  if (!path) return { kind: "none" };
+  // A check for another path is about to be replaced by one for this path.
+  if (check.path !== path) return { kind: "checking", path };
+  switch (check.result.status) {
+    case "idle":
+    case "loading":
+      return { kind: "checking", path };
+    case "error":
+      return { kind: "unknown", path };
+    case "ready":
+      return classifyTarget(check.result.data, path, sourceUrl);
+    default:
+      return assertNever(check.result, "resource");
+  }
+}
+
+/** Clone stays off until the folder is known to be usable. A failed check does not
+ * block: the backend checks the folder again before cloning. */
+export function destinationBlocksClone(destination: Destination): boolean {
+  return destination.kind === "checking" || destination.kind === "otherRepo" || destination.kind === "occupied";
+}
+
+/** Whether the GitHub tab can list repositories, and if not, why. */
+export type GhAvailability =
+  | { kind: "checking" }
+  | { kind: "ready"; status: GhStatus }
+  | { kind: "notInstalled"; message: string }
+  | { kind: "notSignedIn"; message: string }
+  | { kind: "failed"; error: string };
+
+export function ghAvailability(status: GhStatus): GhAvailability {
+  if (!status.installed) return { kind: "notInstalled", message: status.message ?? "" };
+  if (!status.authenticated) return { kind: "notSignedIn", message: status.message ?? "" };
+  return { kind: "ready", status };
+}
+
+/** The owner filter in effect: the stored owner while it is still in `owners`, else ""
+ * (all owners), e.g. after a refresh dropped the owner's last repository. */
+export function effectiveOwner(owner: string, owners: { owner: string }[]): string {
+  return owner && owners.some((entry) => entry.owner === owner) ? owner : "";
+}
+
+/** The repositories the picker shows, in display order (grouped by owner). */
+export function visibleRepos(repos: GhRepo[], self: string | null | undefined, owner: string, query: string): GhRepo[] {
+  const scoped = owner ? repos.filter((repo) => repo.owner === owner) : repos;
+  return groupByOwner(filterRepos(scoped, query), self).flatMap((group) => group.repos);
+}
+
+/** The repository picker's popover. The cursor is a repository (`nameWithOwner`), not
+ * a row index, so it stays on the same repository when the list changes under it. */
+export type Picker = { open: false } | { open: true; query: string; owner: string; activeKey: string | null };
+
+export type PickerEvent =
+  | { type: "opened"; query: string; owner: string; selectedKey: string | null }
+  | { type: "closed" }
+  | { type: "queryChanged"; query: string }
+  | { type: "ownerChanged"; owner: string }
+  | { type: "moved"; delta: number }
+  | { type: "hovered"; key: string }
+  | { type: "listChanged" };
+
+/** `keys` = nameWithOwner of the rows visible once the event applies, in order.
+ * Returns `picker` itself when nothing changes. */
+export function pickerReduce(picker: Picker, event: PickerEvent, keys: string[]): Picker {
+  const first = keys[0] ?? null;
+  switch (event.type) {
+    case "opened": {
+      // Typing on the closed picker searches, so the first match is the useful row.
+      const activeKey =
+        !event.query && event.selectedKey && keys.includes(event.selectedKey) ? event.selectedKey : first;
+      return { open: true, query: event.query, owner: event.owner, activeKey };
+    }
+    case "closed":
+      return picker.open ? { open: false } : picker;
+    case "queryChanged":
+      return picker.open ? { ...picker, query: event.query, activeKey: first } : picker;
+    case "ownerChanged":
+      return picker.open ? { ...picker, owner: event.owner, activeKey: first } : picker;
+    case "moved": {
+      if (!picker.open || !keys.length) return picker;
+      const current = Math.max(0, picker.activeKey ? keys.indexOf(picker.activeKey) : 0);
+      const activeKey = keys[Math.max(0, Math.min(keys.length - 1, current + event.delta))];
+      return activeKey === picker.activeKey ? picker : { ...picker, activeKey };
+    }
+    case "hovered":
+      return picker.open && picker.activeKey !== event.key && keys.includes(event.key)
+        ? { ...picker, activeKey: event.key }
+        : picker;
+    case "listChanged": {
+      if (!picker.open) return picker;
+      if (picker.activeKey && keys.includes(picker.activeKey)) return picker;
+      return picker.activeKey === first ? picker : { ...picker, activeKey: first };
+    }
+    default:
+      return assertNever(event, "picker event");
+  }
+}
+
+/** Identity of the clone source, so the folder name and branch reset only when the
+ * repository changes, not when its URL is re-spelled (https ⇄ ssh, `.git`, case). */
+export function sourceKey(tab: "github" | "url", repo: GhRepo | null, url: string): string {
+  if (tab === "github") return repo ? `github:${repo.nameWithOwner}` : "";
+  const normalized = normalizeRemote(url);
+  return normalized ? `url:${normalized}` : "";
 }

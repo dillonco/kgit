@@ -1,3 +1,7 @@
+import type { GitActionKind } from "./actions";
+
+export type { GitActionKind };
+
 export type FileGroup = "staged" | "unstaged" | "untracked" | "conflicted";
 
 export interface FileStatus {
@@ -36,6 +40,9 @@ export interface Worktree {
   prunable: boolean;
 }
 
+/** The single operation a repository is paused in (rebase > am > merge > cherryPick > revert). */
+export type RepoOperation = "merge" | "rebase" | "am" | "cherryPick" | "revert";
+
 export interface RepositoryState {
   root: string;
   /** Absolute git dir; in a linked worktree this is not `<root>/.git`. */
@@ -46,6 +53,7 @@ export interface RepositoryState {
   rebasing: boolean;
   cherryPicking: boolean;
   reverting: boolean;
+  operation?: RepoOperation | null;
   files: FileStatus[];
   branches: Branch[];
   remotes: string[];
@@ -67,6 +75,7 @@ export interface WorktreeStatus {
   rebasing: boolean;
   cherryPicking: boolean;
   reverting: boolean;
+  operation?: RepoOperation | null;
   files: FileStatus[];
 }
 
@@ -108,7 +117,7 @@ export interface CommitDetail {
 }
 
 export interface GitAction {
-  kind: string;
+  kind: GitActionKind;
   path?: string | null;
   message?: string | null;
   branch?: string | null;
@@ -158,8 +167,10 @@ export interface BranchAudit {
   lastCommitUnix: number;
   lastCommitRelative: string;
   worktreePath?: string | null;
-  classification: string; // "current" | "base" | "merged" | "squashMerged" | "gone" | "stale" | "active"
+  classification: BranchClassification;
 }
+
+export type BranchClassification = "current" | "base" | "merged" | "squashMerged" | "gone" | "stale" | "active";
 
 export interface BranchCleanupReport {
   base: string;
@@ -186,7 +197,7 @@ export interface GhStatus {
   authenticated: boolean;
   login?: string | null;
   host: string;
-  protocol: string; // "https" | "ssh"
+  protocol: "https" | "ssh";
   message?: string | null;
 }
 
@@ -238,8 +249,10 @@ export interface CloneTarget {
 }
 
 
+export type RebaseAction = "pick" | "reword" | "squash" | "fixup" | "drop";
+
 export interface RebaseStep {
-  action: string;
+  action: RebaseAction;
   hash: string;
   message?: string | null;
 }

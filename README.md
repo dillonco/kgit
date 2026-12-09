@@ -59,6 +59,9 @@ npm run build
 `npm run dev:ui` serves the UI in a plain browser with an in-memory demo repository
 (no Rust build needed), which is useful for design work and UI testing.
 
+State and lifecycle conventions, with a catalog of every state machine in the app, are in
+[docs/state-machines.md](docs/state-machines.md).
+
 `npm run build` produces a macOS app bundle at:
 
 ```text

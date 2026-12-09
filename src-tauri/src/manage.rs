@@ -240,15 +240,28 @@ pub(crate) fn checkout_autostash(root: &Path, branch: &str) -> Result<GitResult,
     if dirty.trim().is_empty() {
         return Ok(run_git(root, &["checkout", branch]));
     }
+    let stash_ref = || git_optional(root, &["rev-parse", "-q", "--verify", "refs/stash"]);
+    let before = stash_ref()?;
     let stash = run_git(root, &["stash", "push", "--include-untracked", "-m", &format!("kGit auto-stash before checking out {branch}")]);
     if !stash.ok {
         return Ok(stash);
     }
+    // `stash push` exits 0 without stashing when the only changes are ones it
+    // cannot save (dirt inside a submodule). Popping then would restore some
+    // older, unrelated stash, so only pop what this call pushed.
+    if !stash_was_created(before.as_deref(), stash_ref()?.as_deref()) {
+        return Ok(run_git(root, &["checkout", branch]));
+    }
     let checkout = run_git(root, &["checkout", branch]);
     if !checkout.ok {
         // Put the changes back where they were.
-        run_git(root, &["stash", "pop"]);
-        return Ok(checkout);
+        let restore = run_git(root, &["stash", "pop"]);
+        if restore.ok {
+            return Ok(checkout);
+        }
+        let mut stderr = checkout.stderr.trim_end().to_string();
+        stderr.push_str("\nYour changes are kept in the stash.");
+        return Ok(GitResult { stderr, ..checkout });
     }
     let pop = run_git(root, &["stash", "pop"]);
     if pop.ok {
@@ -262,6 +275,11 @@ pub(crate) fn checkout_autostash(root: &Path, branch: &str) -> Result<GitResult,
         ),
         ..pop
     })
+}
+
+/// Whether `stash push` added an entry: `refs/stash` moved (or appeared).
+fn stash_was_created(before: Option<&str>, after: Option<&str>) -> bool {
+    after.is_some() && after != before
 }
 
 #[tauri::command(async)]
@@ -805,6 +823,37 @@ mod tests {
         assert_eq!(fs::read_to_string(repo.path().join("a.txt")).unwrap(), "edited\n");
         assert!(repo.path().join("new.txt").exists());
         assert!(state.stashes.is_empty());
+    }
+
+    #[test]
+    fn autostash_does_not_pop_an_older_stash_when_nothing_was_stashed() {
+        assert!(stash_was_created(None, Some("abc")));
+        assert!(stash_was_created(Some("abc"), Some("def")));
+        assert!(!stash_was_created(Some("abc"), Some("abc")));
+        assert!(!stash_was_created(None, None));
+
+        // The full path: the only dirt is inside a submodule, which `stash push`
+        // cannot save, while an older, unrelated stash exists.
+        let sub = TempRepo::new();
+        write_file(sub.path(), "s.txt", "sub\n");
+        commit_all(sub.path(), "sub init");
+        let repo = TempRepo::new();
+        write_file(repo.path(), "a.txt", "a\n");
+        commit_all(repo.path(), "init");
+        let sub_url = sub.path().display().to_string();
+        run(repo.path(), &["-c", "protocol.file.allow=always", "submodule", "add", "--", &sub_url, "sub"]);
+        commit_all(repo.path(), "add submodule");
+        run(repo.path(), &["branch", "other"]);
+        write_file(repo.path(), "a.txt", "older work\n");
+        run(repo.path(), &["stash", "push", "-m", "older"]);
+        write_file(&repo.path().join("sub"), "s.txt", "dirty inside the submodule\n");
+
+        let result = checkout_autostash(repo.path(), "other").unwrap();
+        assert!(result.ok, "{}", result.stderr);
+        let state = repository_state(repo.path()).unwrap();
+        assert_eq!(state.current_branch.as_deref(), Some("other"));
+        assert_eq!(state.stashes.len(), 1, "the older stash must stay in the stash list");
+        assert_eq!(fs::read_to_string(repo.path().join("a.txt")).unwrap(), "a\n");
     }
 
     #[test]

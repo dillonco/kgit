@@ -1,10 +1,11 @@
 <script lang="ts">
+  import type { GitActionKind } from "./actions";
   import type { FileStatus } from "./types";
 
   export let title: string;
   export let files: FileStatus[];
   export let open: (file: FileStatus) => void;
-  export let action: (file: FileStatus, kind: string, label: string) => void;
+  export let action: (file: FileStatus, kind: GitActionKind, label: string) => void;
   export let selectedPath: string | undefined = undefined;
   export let tree = false;
   export let hideWhenEmpty = false;
@@ -43,7 +44,7 @@
     return { glyph: "✎", cls: "st-mod" };
   }
 
-  function actionsFor(file: FileStatus) {
+  function actionsFor(file: FileStatus): { kind: GitActionKind; label: string }[] {
     if (file.group === "staged") return [{ kind: "unstage", label: "Unstage" }];
     if (file.group === "conflicted") return [{ kind: "markResolved", label: "Mark Resolved" }];
     if (file.group === "untracked") {

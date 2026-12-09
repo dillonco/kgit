@@ -17,20 +17,26 @@
     pickRepositoryFolder,
   } from "./git";
   import { trapFocus } from "./modal";
+  import { cloneReduce, settlePendingClone, type CloneEvent, type CloneRun } from "./cloneFlow";
   import {
     cacheRepoList,
     cachedRepoList,
+    destinationBlocksClone,
+    destinationFor,
+    ghAvailability,
     githubCloneUrl,
     joinPath,
     lastCloneParent,
     rememberCloneParent,
     resolveCloneUrl,
-    sameRemote,
+    sourceKey,
     splitPath,
     suggestClonePath,
+    type GhAvailability,
   } from "./cloneUtils";
+  import { dataOf, errorOf, idle, isLoading, latestGuard, latestLoader, type Resource } from "./resource";
   import RepoPicker from "./RepoPicker.svelte";
-  import type { CloneProgress, CloneTarget, GhRepo, GhStatus, RemoteBranches, RepositoryState } from "./types";
+  import type { CloneTarget, GhRepo, RemoteBranches, RepositoryState } from "./types";
 
   export let clonePath: string;
   export let onClose: () => void;
@@ -40,16 +46,16 @@
 
   // `gh_status` and `gh_repo_list` are fired together so the repo list fetch
   // does not delay the quick status check. The tab defaults to GitHub
-  // optimistically; it flips to URL once, when status resolves to "not
-  // installed" or "not signed in", and never auto-switches after that.
+  // optimistically; it flips to URL once, when status first resolves to
+  // anything but ready, and never auto-switches after that.
   let activeTab: "github" | "url" = "github";
-  let statusLoading = true;
-  let status: GhStatus | null = null;
+  let gh: GhAvailability = { kind: "checking" };
+  let autoSwitched = false;
+  const statusGuard = latestGuard();
 
-  let repos: GhRepo[] = cachedRepoList() ?? [];
-  let reposLoading = repos.length === 0;
-  let reposRefreshing = false;
-  let reposError = "";
+  // Stale-while-revalidate: the cached list shows at once while a fresh one loads.
+  const cachedRepos = cachedRepoList();
+  let repoList: Resource<GhRepo[]> = cachedRepos ? { status: "ready", data: cachedRepos } : idle;
   let onDisk = new Set<string>();
 
   let selectedRepo: GhRepo | null = null;
@@ -57,56 +63,110 @@
 
   let parentDir = lastCloneParent() || clonePath;
   let folderName = "";
-  let lastSource = "";
+  let lastSourceKey = "";
 
   let optionsOpen = false;
   let branch = "";
   let shallow = false;
   let submodules = false;
   let addUpstream = true;
-  let forkParent: string | null = null;
-  let remoteBranches: RemoteBranches | null = null;
+  // Keyed by the fork it was asked for, so a late answer can never apply to another source.
+  let forkParent: { for: string; parent: Resource<string | null> } | null = null;
+  let branchList: Resource<RemoteBranches> = idle;
   let branchesFor = "";
-  let branchesLoading = false;
-  let branchesError = "";
-  let branchTimer: ReturnType<typeof setTimeout> | undefined;
 
-  let target: CloneTarget | null = null;
-  let targetFor = "";
-  let targetRequest = 0;
-  let targetTimer: ReturnType<typeof setTimeout> | undefined;
-  let onDiskTimer: ReturnType<typeof setTimeout> | undefined;
+  let targetCheck: { path: string; result: Resource<CloneTarget> } = { path: "", result: idle };
 
-  let busy = false;
-  let stopping = false;
-  let progress: CloneProgress | null = null;
-  let cloneError = "";
-  let cloneErrorTarget = "";
-  let cloneNotice = "";
+  let run: CloneRun = { kind: "idle" };
+  let lastFormKey = "";
+  // A Clone asked for while the destination check was running: the form (tab, source,
+  // path) it was asked for. It runs once the check answers, if the answer allows a clone.
+  let pendingCloneFor: string | null = null;
 
-  loadStatus();
+  const repoLoader = latestLoader(
+    () => ghRepoList(),
+    (next) => {
+      // The seeded cache is not this loader's own result, so carry it as `stale` here.
+      const shown = dataOf(repoList);
+      if ((next.status === "loading" || next.status === "error") && next.stale === undefined && shown) {
+        repoList = { ...next, stale: shown };
+      } else {
+        repoList = next;
+      }
+      if (next.status !== "ready") return;
+      cacheRepoList(next.data);
+      // Point the selection at the fresh object; same repository, so not a new selection.
+      const key = selectedRepo?.nameWithOwner;
+      if (key) selectedRepo = next.data.find((repo) => repo.nameWithOwner === key) ?? selectedRepo;
+    },
+    { keepStale: true },
+  );
+
+  const forkLoader = latestLoader(ghRepoParent, (parent, key: string) => (forkParent = { for: key, parent }));
+
+  // Typed URLs wait for typing to pause; a picked repository loads at once.
+  function setBranches(next: Resource<RemoteBranches>, url: string) {
+    branchList = next;
+    branchesFor = url;
+  }
+  const typedBranchLoader = latestLoader(listRemoteBranches, setBranches, { debounceMs: 450 });
+  const pickedBranchLoader = latestLoader(listRemoteBranches, setBranches);
+
+  const targetLoader = latestLoader(
+    inspectCloneTarget,
+    (result, path: string) => {
+      targetCheck = { path, result };
+      void settlePending();
+    },
+    { debounceMs: 150 },
+  );
+
+  const onDiskLoader = latestLoader(
+    async ({ list, parent }: { list: GhRepo[]; parent: string }) => {
+      const paths = list.map((repo) => joinPath(parent, repo.name));
+      const existing = new Set(await existingCheckouts(paths));
+      return new Set(list.filter((_, i) => existing.has(paths[i])).map((repo) => repo.nameWithOwner));
+    },
+    (next) => {
+      if (next.status === "ready") onDisk = next.data;
+    },
+    { debounceMs: 200 },
+  );
+
+  // Attached to the root element: nothing may land after the dialog is gone.
+  function cancelLoadsOnDestroy(_node: HTMLElement) {
+    return {
+      destroy() {
+        pendingCloneFor = null;
+        statusGuard.invalidate();
+        repoLoader.cancel();
+        forkLoader.cancel();
+        typedBranchLoader.cancel();
+        pickedBranchLoader.cancel();
+        targetLoader.cancel();
+        onDiskLoader.cancel();
+      },
+    };
+  }
+
+  loadStatus(false);
   loadRepos();
 
-  function loadStatus() {
-    statusLoading = true;
+  function loadStatus(thenRepos: boolean) {
+    const current = statusGuard.begin();
+    gh = { kind: "checking" };
     ghStatus()
-      .then((result) => {
-        status = result;
-        if (!(result.installed && result.authenticated)) switchToUrlTab();
-      })
-      .catch((err) => {
-        status = {
-          installed: false,
-          authenticated: false,
-          login: null,
-          host: "github.com",
-          protocol: "https",
-          message: String(err),
-        };
-        switchToUrlTab();
-      })
-      .finally(() => {
-        statusLoading = false;
+      .then((result) => ghAvailability(result))
+      .catch((err): GhAvailability => ({ kind: "failed", error: String(err).replace(/^Error: /, "") }))
+      .then((next) => {
+        if (!current()) return;
+        gh = next;
+        if (gh.kind === "ready") {
+          if (thenRepos) loadRepos();
+        } else if (!autoSwitched) {
+          autoSwitched = true;
+          switchToUrlTab();
+        }
       });
   }
 
@@ -121,29 +181,13 @@
   }
 
   function loadRepos() {
-    reposError = "";
-    if (repos.length) reposRefreshing = true;
-    else reposLoading = true;
-    ghRepoList()
-      .then((result) => {
-        repos = result;
-        cacheRepoList(result);
-        if (selectedRepo) {
-          selectedRepo = result.find((repo) => repo.nameWithOwner === selectedRepo?.nameWithOwner) ?? selectedRepo;
-        }
-      })
-      .catch((err) => {
-        reposError = String(err);
-      })
-      .finally(() => {
-        reposLoading = false;
-        reposRefreshing = false;
-      });
+    // Listing needs a working, signed-in gh; while the first status check runs it is fired optimistically.
+    if (gh.kind !== "ready" && gh.kind !== "checking") return;
+    void repoLoader.load(undefined);
   }
 
   function retry() {
-    loadStatus();
-    loadRepos();
+    loadStatus(true);
   }
 
   async function handleOpenTerminal() {
@@ -155,21 +199,14 @@
     }
   }
 
-  // Mark repos that already have a checkout under the chosen folder.
-  $: scheduleOnDisk(repos, parentDir);
+  $: status = gh.kind === "ready" ? gh.status : null;
+  $: repos = dataOf(repoList) ?? [];
+  $: reposLoading = isLoading(repoList) && !repos.length;
+  $: reposRefreshing = isLoading(repoList) && repos.length > 0;
+  $: reposError = errorOf(repoList);
 
-  function scheduleOnDisk(list: GhRepo[], parent: string) {
-    clearTimeout(onDiskTimer);
-    onDiskTimer = setTimeout(() => {
-      const paths = list.map((repo) => joinPath(parent, repo.name));
-      existingCheckouts(paths)
-        .then((found) => {
-          const existing = new Set(found);
-          onDisk = new Set(list.filter((_, i) => existing.has(paths[i])).map((repo) => repo.nameWithOwner));
-        })
-        .catch(() => {});
-    }, 200);
-  }
+  // Mark repos that already have a checkout under the chosen folder.
+  $: void onDiskLoader.load({ list: repos, parent: parentDir });
 
   $: resolvedUrl = resolveCloneUrl(urlValue, status?.protocol);
   $: sourceUrl =
@@ -183,102 +220,138 @@
   $: sourceLabel = activeTab === "github" ? (selectedRepo?.nameWithOwner ?? "") : resolvedUrl;
 
   // The folder name follows the chosen repository; choosing a different
-  // repository resets it (and the per-repo branch). Edits stick until then.
-  $: onSourceChange(sourceUrl);
+  // repository resets it (and the per-repo branch). Edits stick until then,
+  // including across a re-spelling of the same repository (https ⇄ ssh).
+  $: onSourceChange(sourceKey(activeTab, selectedRepo, resolvedUrl), sourceUrl);
 
-  function onSourceChange(url: string) {
-    if (url === lastSource) return;
-    lastSource = url;
+  function onSourceChange(key: string, url: string) {
+    if (key === lastSourceKey) return;
+    lastSourceKey = key;
     folderName = url ? splitPath(suggestClonePath(url, "/")).name : "";
     branch = "";
-    remoteBranches = null;
-    branchesFor = "";
-    branchesError = "";
   }
 
   $: currentPath = joinPath(parentDir, folderName);
 
   // Forks: ask GitHub which repository this one came from.
-  $: loadForkParent(activeTab === "github" ? selectedRepo : null);
+  $: watchForkParent(selectedRepo);
 
-  function loadForkParent(repo: GhRepo | null) {
-    forkParent = null;
-    if (!repo?.isFork) return;
-    const key = repo.nameWithOwner;
-    ghRepoParent(key)
-      .then((parent) => {
-        if (selectedRepo?.nameWithOwner === key) forkParent = parent;
-      })
-      .catch(() => {});
-  }
-
-  // Branches load only once Options is open, so browsing costs nothing.
-  $: if (optionsOpen) scheduleBranches(sourceUrl);
-
-  function scheduleBranches(url: string) {
-    clearTimeout(branchTimer);
-    if (!url || url === branchesFor) return;
-    branchTimer = setTimeout(
-      () => {
-        branchesFor = url;
-        branchesLoading = true;
-        branchesError = "";
-        listRemoteBranches(url)
-          .then((result) => {
-            if (branchesFor === url) remoteBranches = result;
-          })
-          .catch((err) => {
-            if (branchesFor === url) {
-              remoteBranches = null;
-              branchesError = String(err).replace(/^Error: /, "");
-            }
-          })
-          .finally(() => {
-            if (branchesFor === url) branchesLoading = false;
-          });
-      },
-      activeTab === "url" ? 450 : 0,
-    );
-  }
-
-  // Check the destination shortly after it stops changing.
-  $: scheduleTargetCheck(currentPath);
-
-  function scheduleTargetCheck(path: string) {
-    clearTimeout(targetTimer);
-    const request = ++targetRequest;
-    if (!path) {
-      target = null;
-      targetFor = "";
+  function watchForkParent(repo: GhRepo | null) {
+    if (!repo?.isFork) {
+      forkLoader.cancel();
+      forkParent = null;
       return;
     }
-    targetTimer = setTimeout(() => {
-      inspectCloneTarget(path)
-        .then((result) => {
-          if (request !== targetRequest) return;
-          target = result;
-          targetFor = path;
-        })
-        .catch(() => {
-          if (request !== targetRequest) return;
-          target = null;
-          targetFor = "";
-        });
-    }, 150);
+    if (forkParent?.for === repo.nameWithOwner) return;
+    void forkLoader.load(repo.nameWithOwner);
   }
 
-  $: targetKnown = Boolean(target) && targetFor === currentPath;
-  $: targetBlocked = targetKnown && Boolean(target?.exists) && !(target?.isDir && target?.isEmpty);
-  $: targetIsSameRepo = targetBlocked && Boolean(target?.isRepo) && sameRemote(target?.originUrl, sourceUrl);
+  // Only a GitHub-tab clone of the very fork that was looked up gets its parent as `upstream`.
+  $: upstreamParent =
+    activeTab === "github" &&
+    selectedRepo &&
+    forkParent?.for === selectedRepo.nameWithOwner &&
+    forkParent.parent.status === "ready"
+      ? forkParent.parent.data
+      : null;
 
-  $: canClone =
-    !busy &&
-    !targetBlocked &&
-    Boolean(currentPath) &&
-    Boolean(sourceUrl) &&
-    (activeTab === "url" || Boolean(status?.authenticated));
-  $: primaryEnabled = targetIsSameRepo ? !busy : canClone;
-  $: primaryLabel = busy ? "Cloning…" : targetIsSameRepo ? "Open Repository" : "Clone";
+  // Branches load only once Options is open, so browsing costs nothing.
+  $: scheduleBranches(optionsOpen, sourceUrl);
+
+  function scheduleBranches(open: boolean, url: string) {
+    if (!url || (!open && branchList.status !== "ready")) {
+      // Nothing to show (or an unfinished load nobody is looking at): drop it.
+      typedBranchLoader.cancel();
+      pickedBranchLoader.cancel();
+      branchList = idle;
+      branchesFor = "";
+      return;
+    }
+    if (!open || url === branchesFor) return;
+    const [use, other] =
+      activeTab === "url" ? [typedBranchLoader, pickedBranchLoader] : [pickedBranchLoader, typedBranchLoader];
+    other.cancel();
+    void use.load(url);
+  }
+
+  $: remoteBranches = branchList.status === "ready" && branchesFor === sourceUrl ? branchList.data : null;
+  $: branchesLoading = isLoading(branchList) && branchesFor === sourceUrl;
+  $: branchesError = branchesFor === sourceUrl ? errorOf(branchList).replace(/^Error: /, "") : "";
+
+  // Check the destination shortly after it stops changing.
+  $: checkTarget(currentPath);
+
+  function checkTarget(path: string) {
+    if (!path) {
+      targetLoader.cancel();
+      targetCheck = { path: "", result: idle };
+      return;
+    }
+    void targetLoader.load(path);
+  }
+
+  $: destination = destinationFor(currentPath, targetCheck, sourceUrl);
+
+  $: busy = run.kind === "cloning";
+  $: stopping = run.kind === "cloning" && run.stopRequested;
+  $: progress = run.kind === "cloning" ? run.progress : null;
+  $: cloneNotice = run.kind === "stopped" ? "Clone stopped. Nothing was left behind." : "";
+
+  // A failure or stop notice belongs to the source and folder it was about.
+  $: dismissOnEdit(`${sourceUrl}\n${currentPath}`);
+
+  function dismissOnEdit(formKey: string) {
+    if (formKey === lastFormKey) return;
+    lastFormKey = formKey;
+    dispatch({ type: "dismissed" });
+  }
+
+  function dispatch(event: CloneEvent) {
+    run = cloneReduce(run, event);
+  }
+
+  // Everything a clone needs apart from the destination check's answer.
+  $: cloneFormReady =
+    !busy && Boolean(currentPath) && Boolean(sourceUrl) && (activeTab === "url" || Boolean(status?.authenticated));
+  $: canClone = cloneFormReady && !destinationBlocksClone(destination);
+  // The form a pending Clone must still match: any edit of the source, folder or tab drops it.
+  $: pendingKey = `${activeTab}\n${sourceUrl}\n${currentPath}`;
+  $: dropPendingOnEdit(pendingKey);
+  // Keyed, so a stale `pendingCloneFor` (edited away this very flush) never reads as pending.
+  $: clonePending = pendingCloneFor !== null && pendingCloneFor === pendingKey && destination.kind === "checking";
+  // While the check runs, Clone stays clickable so the request registers; it then waits.
+  $: primaryEnabled =
+    destination.kind === "sameRepo"
+      ? !busy
+      : canClone || (cloneFormReady && destination.kind === "checking" && !clonePending);
+  $: primaryLabel = busy
+    ? "Cloning…"
+    : clonePending
+      ? "Checking…"
+      : destination.kind === "sameRepo"
+        ? "Open Repository"
+        : "Clone";
+
+  function dropPendingOnEdit(key: string) {
+    if (pendingCloneFor !== null && pendingCloneFor !== key) pendingCloneFor = null;
+  }
+
+  // The destination check answered: run a waiting Clone if the answer allows one.
+  // Waits a tick so `destination` and the form state reflect the answer.
+  async function settlePending() {
+    if (pendingCloneFor === null) return;
+    await tick();
+    if (pendingCloneFor === null) return;
+    if (pendingCloneFor !== pendingKey) {
+      pendingCloneFor = null;
+      return;
+    }
+    const next = settlePendingClone(destination);
+    if (next === "wait") return;
+    pendingCloneFor = null;
+    // An existing checkout or a blocked folder is only shown, never acted on unseen.
+    if (next === "clone" && canClone) startClone();
+  }
 
   function selectRepo(repo: GhRepo) {
     selectedRepo = repo;
@@ -300,21 +373,27 @@
 
   function primaryAction() {
     if (!primaryEnabled) return;
-    if (targetIsSameRepo) {
-      void onOpenExisting(targetFor);
+    if (destination.kind === "sameRepo") {
+      // The typed path may start with `~`; the backend's expanded path is the one that opens.
+      void onOpenExisting(destination.resolvedPath);
       return;
     }
-    const upstreamUrl = forkParent && addUpstream ? githubCloneUrl(forkParent, status?.protocol) : null;
-    performClone(sourceUrl, currentPath, sourceLabel, upstreamUrl);
+    if (destination.kind === "checking") {
+      // Never clone before the check answers; remember the request instead of dropping it.
+      pendingCloneFor = pendingKey;
+      return;
+    }
+    startClone();
   }
 
-  async function performClone(url: string, path: string, label: string, upstreamUrl: string | null) {
-    busy = true;
-    stopping = false;
-    cloneError = "";
-    cloneNotice = "";
-    cloneErrorTarget = label;
-    progress = { phase: "Starting", percent: null, line: `Cloning ${label} into ${path}` };
+  function startClone() {
+    const upstreamUrl = upstreamParent && addUpstream ? githubCloneUrl(upstreamParent, status?.protocol) : null;
+    performClone(sourceUrl, currentPath, sourceLabel, parentDir, upstreamUrl);
+  }
+
+  // Everything about the run is captured at the start; later form edits cannot change it.
+  async function performClone(url: string, path: string, label: string, parent: string, upstreamUrl: string | null) {
+    dispatch({ type: "started", label, path, parent });
     try {
       const nextState = await cloneRepository(
         {
@@ -325,30 +404,23 @@
           recurseSubmodules: submodules,
           upstreamUrl,
         },
-        (update) => (progress = update),
+        (update) => dispatch({ type: "progress", progress: update }),
       );
-      rememberCloneParent(parentDir);
+      rememberCloneParent(parent);
       await onCloned(nextState);
+      dispatch({ type: "resolved" });
     } catch (err) {
-      if (stopping) cloneNotice = "Clone stopped. Nothing was left behind.";
-      else cloneError = String(err).replace(/^Error: /, "");
+      dispatch({ type: "rejected", error: String(err).replace(/^Error: /, "") });
       // The folder may have been created and removed; re-check it.
-      scheduleTargetCheck(currentPath);
-    } finally {
-      busy = false;
-      stopping = false;
-      progress = null;
+      checkTarget(currentPath);
     }
   }
 
   async function stopClone() {
-    if (!busy || stopping) return;
-    stopping = true;
-    try {
-      await cancelClone();
-    } catch {
-      stopping = false;
-    }
+    if (run.kind !== "cloning" || run.stopRequested) return;
+    dispatch({ type: "stopRequested" });
+    const accepted = await cancelClone().catch(() => false);
+    if (!accepted) dispatch({ type: "stopIgnored" });
   }
 
   function onKey(event: KeyboardEvent) {
@@ -356,14 +428,15 @@
     const primaryChord = (event.metaKey || event.ctrlKey) && event.key === "Enter";
     if (primaryChord) {
       event.preventDefault();
-      primaryAction();
+      // A held chord auto-repeats; only the first press confirms.
+      if (!event.repeat) primaryAction();
       return;
     }
     if (event.key === "Enter") {
       const el = event.target as HTMLElement | null;
       if (el && el.tagName === "INPUT" && (el as HTMLInputElement).type === "text") {
         event.preventDefault();
-        primaryAction();
+        if (!event.repeat) primaryAction();
       }
       return;
     }
@@ -374,7 +447,7 @@
     }
   }
 
-  $: githubReady = !statusLoading && Boolean(status?.installed && status?.authenticated);
+  $: githubReady = gh.kind === "ready";
   $: branchPlaceholder = remoteBranches?.defaultBranch ?? selectedRepo?.defaultBranch ?? null;
   $: optionsSummary = [branch.trim() && `branch ${branch.trim()}`, shallow && "shallow", submodules && "submodules"]
     .filter(Boolean)
@@ -386,6 +459,7 @@
 <div
   class="modal-backdrop"
   role="presentation"
+  use:cancelLoadsOnDestroy
   on:click={(event) => event.target === event.currentTarget && !busy && onClose()}
 >
   <div
@@ -409,7 +483,10 @@
           aria-controls="clone-form"
           class:active={activeTab === "github"}
           disabled={busy}
-          on:click={() => (activeTab = "github")}
+          on:click={() => {
+            if (activeTab !== "github") pendingCloneFor = null;
+            activeTab = "github";
+          }}
         >
           GitHub
         </button>
@@ -421,7 +498,10 @@
           aria-controls="clone-form"
           class:active={activeTab === "url"}
           disabled={busy}
-          on:click={() => (activeTab = "url")}
+          on:click={() => {
+            if (activeTab !== "url") pendingCloneFor = null;
+            activeTab = "url";
+          }}
         >
           URL
         </button>
@@ -430,18 +510,32 @@
       <div id="clone-form" class="clone-form" role="tabpanel" class:busy-lock={busy}>
         <label for="clone-parent">Where to clone to</label>
         <div class="row">
-          <input id="clone-parent" type="text" bind:value={parentDir} placeholder="~/dev" spellcheck="false" />
-          <button type="button" class="btn" on:click={chooseFolder}>Browse…</button>
+          <input
+            id="clone-parent"
+            type="text"
+            bind:value={parentDir}
+            placeholder="~/dev"
+            spellcheck="false"
+            disabled={busy}
+          />
+          <button type="button" class="btn" on:click={chooseFolder} disabled={busy}>Browse…</button>
         </div>
 
         {#if activeTab === "github"}
           <span class="label">Repository to clone</span>
-          {#if status && !status.installed}
+          {#if gh.kind === "checking" && autoSwitched}
+            <div class="note" role="status">Checking the GitHub CLI…</div>
+          {:else if gh.kind === "failed"}
+            <div class="note" role="alert">
+              Couldn't check the GitHub CLI: {gh.error}
+              <button type="button" class="link" on:click={retry}>Retry</button>, or use the URL tab.
+            </div>
+          {:else if gh.kind === "notInstalled"}
             <div class="note">
               GitHub CLI not found. Install it with <code>brew install gh</code>, then
               <button type="button" class="link" on:click={retry}>retry</button>, or use the URL tab.
             </div>
-          {:else if status && !status.authenticated}
+          {:else if gh.kind === "notSignedIn"}
             <div class="note">
               GitHub CLI isn't signed in. Run <code>gh auth login</code>
               (<button type="button" class="link" on:click={handleOpenTerminal}>open Terminal</button>), then
@@ -451,7 +545,7 @@
             <RepoPicker
               {repos}
               self={status?.login ?? null}
-              loading={reposLoading || (statusLoading && !repos.length)}
+              loading={reposLoading || (gh.kind === "checking" && !repos.length)}
               refreshing={reposRefreshing}
               error={reposError}
               selected={selectedRepo}
@@ -472,6 +566,7 @@
             autocomplete="off"
             spellcheck="false"
             bind:value={urlValue}
+            disabled={busy}
           />
         {/if}
 
@@ -483,18 +578,24 @@
           placeholder={activeTab === "github" ? "set by the repository" : "set by the URL"}
           spellcheck="false"
           autocomplete="off"
+          disabled={busy}
         />
 
         <span class="label" aria-hidden="true"></span>
-        <p class="hint" class:ok={targetIsSameRepo} class:warn={targetBlocked && !targetIsSameRepo} role="status">
+        <p
+          class="hint"
+          class:ok={destination.kind === "sameRepo"}
+          class:warn={destination.kind === "otherRepo" || destination.kind === "occupied"}
+          role="status"
+        >
           {#if !currentPath || !sourceUrl}
             Full path: <code>{currentPath || joinPath(parentDir, "…")}</code>
-          {:else if targetIsSameRepo}
-            Already cloned at <code>{targetFor}</code>, so this opens it instead.
-          {:else if targetBlocked && target?.isRepo}
-            <code>{targetFor}</code> holds a different repository. Pick another folder name.
-          {:else if targetBlocked}
-            <code>{targetFor}</code> already exists and isn't empty. Pick another folder name.
+          {:else if destination.kind === "sameRepo"}
+            Already cloned at <code>{destination.path}</code>, so this opens it instead.
+          {:else if destination.kind === "otherRepo"}
+            <code>{destination.path}</code> holds a different repository. Pick another folder name.
+          {:else if destination.kind === "occupied"}
+            <code>{destination.path}</code> already exists and isn't empty. Pick another folder name.
           {:else}
             Full path: <code>{currentPath}</code>
             {#if activeTab === "url" && resolvedUrl !== urlValue.trim()}
@@ -508,12 +609,12 @@
         <summary>
           Options
           {#if optionsSummary}<span class="summary-note">{optionsSummary}</span>{/if}
-          {#if forkParent && addUpstream && !optionsOpen}<span class="summary-note">+ upstream remote</span>{/if}
+          {#if upstreamParent && addUpstream && !optionsOpen}<span class="summary-note">+ upstream remote</span>{/if}
         </summary>
         <div class="options-grid">
           <label for="clone-branch">Branch</label>
           {#if remoteBranches && remoteBranches.branches.length}
-            <select id="clone-branch" bind:value={branch}>
+            <select id="clone-branch" bind:value={branch} disabled={busy}>
               <option value="">Default{remoteBranches.defaultBranch ? ` (${remoteBranches.defaultBranch})` : ""}</option>
               {#each remoteBranches.branches.filter((name) => name !== remoteBranches?.defaultBranch) as name (name)}
                 <option value={name}>{name}</option>
@@ -532,15 +633,17 @@
               title={branchesError || undefined}
               autocomplete="off"
               spellcheck="false"
+              disabled={busy}
             />
           {/if}
           <span class="label" aria-hidden="true"></span>
           <div class="checks">
-            <label class="checkbox"><input type="checkbox" bind:checked={shallow} /> Shallow (latest commit only)</label>
-            <label class="checkbox"><input type="checkbox" bind:checked={submodules} /> Include submodules</label>
-            {#if forkParent}
+            <label class="checkbox"><input type="checkbox" bind:checked={shallow} disabled={busy} /> Shallow (latest commit only)</label>
+            <label class="checkbox"><input type="checkbox" bind:checked={submodules} disabled={busy} /> Include submodules</label>
+            {#if upstreamParent}
               <label class="checkbox">
-                <input type="checkbox" bind:checked={addUpstream} /> Add <code>upstream</code> remote for {forkParent}
+                <input type="checkbox" bind:checked={addUpstream} disabled={busy} /> Add <code>upstream</code> remote for
+                {upstreamParent}
               </label>
             {/if}
           </div>
@@ -573,14 +676,14 @@
       {#if cloneNotice}
         <p class="hint" role="status">{cloneNotice}</p>
       {/if}
-      {#if cloneError}
-        <p class="panel-error" role="alert">Could not clone {cloneErrorTarget}&#10;{cloneError}</p>
+      {#if run.kind === "failed"}
+        <p class="panel-error" role="alert">Could not clone {run.label}&#10;{run.error}</p>
       {/if}
     </div>
     <div class="modal-footer">
       {#if activeTab === "github" && githubReady}
         <span class="footer-tertiary footer-note">
-          {status?.login} · via {status?.protocol === "ssh" ? "SSH" : "HTTPS"}
+          {status?.login ? `${status.login} · ` : ""}via {status?.protocol === "ssh" ? "SSH" : "HTTPS"}
         </span>
       {/if}
       {#if busy}
@@ -591,9 +694,9 @@
         <button type="button" class="btn" on:click={onClose}>Cancel</button>
       {/if}
       <button type="button" class="btn btn-primary" on:click={primaryAction} disabled={!primaryEnabled}>
-        {#if busy}
+        {#if busy || clonePending}
           <span class="btn-spinner" aria-hidden="true"></span>
-        {:else if !targetIsSameRepo}
+        {:else if destination.kind !== "sameRepo"}
           <svg viewBox="0 0 15 15" aria-hidden="true"><path d="M7.5 2v8M4 7l3.5 3.5L11 7M2.5 13h10" /></svg>
         {/if}
         {primaryLabel}

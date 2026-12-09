@@ -1,7 +1,8 @@
 <script lang="ts">
   // The open repository's pull requests and issues on GitHub (through gh).
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import { ghIssueList, ghPrList, openUrl } from "./git";
+  import { dataOf, errorOf, idle, latestLoader, type Resource } from "./resource";
   import type { Issue, PullRequest } from "./types";
 
   export let currentBranch: string;
@@ -12,35 +13,66 @@
   export let onLoaded: (prs: PullRequest[]) => void = () => {};
 
   let tab: "prs" | "issues" = "prs";
-  let prs: PullRequest[] = [];
-  let issues: Issue[] = [];
   let mineOnly = false;
-  let loading = true;
-  let error = "";
 
-  async function load() {
-    loading = true;
-    error = "";
-    try {
-      if (tab === "prs") {
-        prs = await ghPrList();
-        onLoaded(prs);
-      } else {
-        issues = await ghIssueList(mineOnly);
-      }
-    } catch (err) {
-      error = String(err);
-    } finally {
-      loading = false;
-    }
+  // Each tab owns its data, so one tab's error or reload never covers the other.
+  let prs: Resource<PullRequest[]> = idle;
+  let issues: Resource<Issue[]> = idle;
+  // The "assigned to me" setting of the latest issues request, and of the list
+  // last received: a list for the other setting is never shown under the box.
+  let issuesRequested: boolean | null = null;
+  let issuesReceived: boolean | null = null;
+
+  const prLoader = latestLoader(
+    () => ghPrList(),
+    (next) => {
+      prs = next;
+      if (next.status === "ready") onLoaded(next.data);
+    },
+    { keepStale: true },
+  );
+
+  const issueLoader = latestLoader(
+    (mine: boolean) => ghIssueList(mine),
+    (next, mine) => {
+      issues = next;
+      if (next.status === "ready") issuesReceived = mine;
+    },
+    { keepStale: true },
+  );
+
+  function loadIssues() {
+    issuesRequested = mineOnly;
+    void issueLoader.load(mineOnly);
   }
 
-  onMount(load);
+  function reload() {
+    if (tab === "prs") void prLoader.load(undefined);
+    else loadIssues();
+  }
+
+  onMount(() => {
+    void prLoader.load(undefined);
+  });
+
+  onDestroy(() => {
+    prLoader.cancel();
+    issueLoader.cancel();
+  });
 
   function select(next: "prs" | "issues") {
     tab = next;
-    void load();
+    if (next === "prs") {
+      if (prs.status === "idle") void prLoader.load(undefined);
+    } else if (issues.status === "idle" || issuesRequested !== mineOnly) {
+      loadIssues();
+    }
   }
+
+  $: prList = dataOf(prs) ?? null;
+  $: issueList = issuesReceived === mineOnly ? dataOf(issues) ?? null : null;
+  $: activeError = errorOf(tab === "prs" ? prs : issues);
+  $: activeHasData = tab === "prs" ? prList !== null : issueList !== null;
 
   const reviewLabel: Record<string, string> = {
     APPROVED: "approved",
@@ -59,21 +91,21 @@
     </div>
     <div class="file-diff-actions">
       {#if tab === "issues"}
-        <label class="checkbox"><input type="checkbox" bind:checked={mineOnly} on:change={load} /> Assigned to me</label>
+        <label class="checkbox"><input type="checkbox" bind:checked={mineOnly} on:change={loadIssues} /> Assigned to me</label>
       {:else}
         <button class="stage-file" on:click={onCreatePr}>New Pull Request from {currentBranch}</button>
       {/if}
-      <button title="Reload" on:click={load}>↻</button>
+      <button title="Reload" on:click={reload}>↻</button>
       <button title="Close" on:click={onClose}>×</button>
     </div>
   </header>
-  {#if loading}
+  {#if activeError}
+    <p class="empty centered">{activeError}</p>
+  {:else if !activeHasData}
     <p class="empty centered">Loading from GitHub…</p>
-  {:else if error}
-    <p class="empty centered">{error}</p>
   {:else if tab === "prs"}
     <div class="reflog-list">
-      {#each prs as pr (pr.number)}
+      {#each prList ?? [] as pr (pr.number)}
         <div class="reflog-row">
           <button class="hub-main" on:click={() => openUrl(pr.url)} title="Open on GitHub">
             <span class="history-hash">#{pr.number}</span>
@@ -90,7 +122,7 @@
     </div>
   {:else}
     <div class="reflog-list">
-      {#each issues as issue (issue.number)}
+      {#each issueList ?? [] as issue (issue.number)}
         <div class="reflog-row">
           <button class="hub-main" on:click={() => openUrl(issue.url)} title="Open on GitHub">
             <span class="history-hash">#{issue.number}</span>

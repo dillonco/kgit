@@ -1,9 +1,16 @@
 <script lang="ts">
-  import { onMount, tick } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
   import { getRefCompare, getRefFileDiff } from "./git";
   import { parseDiffRows } from "./diffRows";
   import DiffTable from "./DiffTable.svelte";
-  import type { Branch, CommitFileChange, FileDiff, RefCompare } from "./types";
+  import {
+    fileAfterCompare,
+    isEmptyCompare as compareIsEmpty,
+    sameQuery,
+    type CompareQuery,
+  } from "./compareQuery";
+  import { dataOf, idle, latestLoader, type Resource } from "./resource";
+  import type { Branch, FileDiff, RefCompare } from "./types";
 
   export let base: string | null;
   export let head: string;
@@ -11,6 +18,8 @@
   export let remoteBranches: string[] = [];
   export let tags: string[] = [];
   export let onClose: () => void;
+  /** False while a dialog sits on top, so Escape belongs to it. */
+  export let escapeEnabled = true;
 
   // Compare is opened either from the top-bar button (base = null, meaning
   // "use the default base") or by shift-clicking two commits in the graph
@@ -19,20 +28,43 @@
   const openedViaButton = base === null;
   let initialFocusDone = false;
 
+  // Drafts: what the inputs say. Nothing below reads them except to start a compare.
   let baseInput = base ?? "";
   let headInput = head;
   let threeDot = true;
   let splitDiff = false;
   let leftCollapsed = false;
 
-  let compare: RefCompare | null = null;
-  let busy = false;
-  let error = "";
+  // A result remembers the query it answers, so a stale list kept on screen while
+  // a newer compare loads (or after it fails) still diffs against its own refs.
+  type ShownCompare = { query: CompareQuery; result: RefCompare };
+  type FileKey = { query: CompareQuery; path: string };
 
-  let selectedFile: CommitFileChange | null = null;
-  let fileDiff: FileDiff | null = null;
-  let fileBusy = false;
-  let fileError = "";
+  /** The query most recently started. */
+  let query: CompareQuery | null = null;
+  let compare: Resource<ShownCompare> = idle;
+  let file: { query: CompareQuery; path: string; diff: Resource<FileDiff> } | null = null;
+
+  const compareLoader = latestLoader(
+    async (q: CompareQuery): Promise<ShownCompare> => ({
+      query: q,
+      result: await getRefCompare(q.base || null, q.head, q.threeDot),
+    }),
+    (next) => applyCompare(next),
+    { keepStale: true },
+  );
+
+  const fileLoader = latestLoader(
+    (key: FileKey) => getRefFileDiff(key.query.base || null, key.query.head, key.path, key.query.threeDot),
+    (next, key) => {
+      if (file && file.path === key.path && sameQuery(file.query, key.query)) file = { ...file, diff: next };
+    },
+  );
+
+  onDestroy(() => {
+    compareLoader.cancel();
+    fileLoader.cancel();
+  });
 
   let baseInputEl: HTMLInputElement | null = null;
   let fileListEl: HTMLDivElement | null = null;
@@ -44,47 +76,59 @@
       lastKey = key;
       baseInput = base ?? "";
       headInput = head;
-      selectedFile = null;
-      fileDiff = null;
+      clearFile();
       void runCompare();
     }
   }
 
+  $: shown = dataOf(compare);
+  $: busy = compare.status === "loading";
+  $: error = compare.status === "error" ? compare.error : "";
+  $: fileDiff = file?.diff.status === "ready" ? file.diff.data : null;
   $: diffRows = fileDiff?.diff ? parseDiffRows(fileDiff.diff) : [];
   $: addCount = diffRows.filter((row) => row.kind === "add").length;
   $: delCount = diffRows.filter((row) => row.kind === "del").length;
-  $: isEmptyCompare = compare != null && compare.ahead === 0;
-  $: summaryText = compare
-    ? `${compare.ahead || compare.behind ? `↑${compare.ahead} ↓${compare.behind}` : "—"} · ${compare.commits.length} ${compare.commits.length === 1 ? "commit" : "commits"} · ${compare.files.length} ${compare.files.length === 1 ? "file" : "files"}`
+  $: isEmptyCompare = shown != null && compareIsEmpty(shown.result);
+  $: summaryText = shown
+    ? `${shown.result.ahead || shown.result.behind ? `↑${shown.result.ahead} ↓${shown.result.behind}` : "—"} · ${shown.result.commits.length} ${shown.result.commits.length === 1 ? "commit" : "commits"} · ${shown.result.files.length} ${shown.result.files.length === 1 ? "file" : "files"}`
     : "";
 
   onMount(() => {
     if (openedViaButton) baseInputEl?.focus();
   });
 
+  function clearFile() {
+    fileLoader.cancel();
+    file = null;
+  }
+
+  function applyCompare(next: Resource<ShownCompare>) {
+    compare = next;
+    if (next.status !== "ready") return;
+    // The open file follows the new result: its diff is reloaded against the new
+    // result's query whenever it is still listed (a re-run of the same compare too,
+    // since the refs may have moved), otherwise it is closed.
+    const path = file?.path ?? null;
+    switch (fileAfterCompare(path, next.data.result.files)) {
+      case "reload":
+        if (path !== null) selectFile(path, next.data.query);
+        break;
+      case "clear":
+        clearFile();
+        break;
+      case "none":
+        break;
+    }
+  }
+
   async function runCompare() {
-    busy = true;
-    error = "";
-    try {
-      const result = await getRefCompare(baseInput.trim() || null, headInput.trim(), threeDot);
-      compare = result;
-      if (selectedFile && !result.files.some((entry) => entry.path === selectedFile?.path)) {
-        selectedFile = null;
-        fileDiff = null;
-      } else if (selectedFile) {
-        await loadFileDiff(selectedFile);
-      }
-    } catch (err) {
-      // Keep the last good result visible; only the error banner reports
-      // the problem (e.g. an unknown ref) so the view never blanks out.
-      error = String(err);
-    } finally {
-      busy = false;
-      if (!initialFocusDone) {
-        initialFocusDone = true;
-        await tick();
-        if (!openedViaButton) fileListEl?.querySelector<HTMLButtonElement>("button")?.focus();
-      }
+    const q: CompareQuery = { base: baseInput.trim(), head: headInput.trim(), threeDot };
+    query = q;
+    await compareLoader.load(q);
+    if (!initialFocusDone && sameQuery(query, q)) {
+      initialFocusDone = true;
+      await tick();
+      if (!openedViaButton) fileListEl?.querySelector<HTMLButtonElement>("button")?.focus();
     }
   }
 
@@ -95,7 +139,7 @@
   }
 
   function swapRefs() {
-    const effectiveBase = baseInput.trim() || compare?.base || "";
+    const effectiveBase = baseInput.trim() || shown?.result.base || "";
     if (!effectiveBase || !headInput.trim()) return;
     const nextHead = effectiveBase;
     const nextBase = headInput.trim();
@@ -107,26 +151,18 @@
   function onRefKeydown(event: KeyboardEvent) {
     if (event.key === "Enter") {
       event.preventDefault();
+      if (event.repeat) return;
       void runCompare();
     }
   }
 
-  async function loadFileDiff(change: CommitFileChange) {
-    fileBusy = true;
-    fileError = "";
-    try {
-      fileDiff = await getRefFileDiff(baseInput.trim() || null, headInput.trim(), change.path, threeDot);
-    } catch (err) {
-      fileDiff = null;
-      fileError = String(err);
-    } finally {
-      fileBusy = false;
-    }
-  }
-
-  function selectFile(change: CommitFileChange) {
-    selectedFile = change;
-    void loadFileDiff(change);
+  // `shown` is reactive and only catches up at the next flush, so a caller that
+  // just applied a result passes its query explicitly.
+  function selectFile(path: string, resultQuery: CompareQuery | undefined = dataOf(compare)?.query) {
+    if (!resultQuery) return;
+    const key: FileKey = { query: resultQuery, path };
+    file = { query: key.query, path, diff: { status: "loading" } };
+    void fileLoader.load(key);
   }
 
   function statusLabel(status: string) {
@@ -146,11 +182,16 @@
   }
 
   function onWindowKeydown(event: KeyboardEvent) {
+    if (!escapeEnabled || event.defaultPrevented) return;
     if (event.key === "Escape") {
       event.preventDefault();
       onClose();
     }
   }
+
+  // Header text reads the started query (or the result on screen), never the drafts.
+  $: refBase = query?.base || shown?.result.base || "base";
+  $: refHead = query?.head || "head";
 </script>
 
 <svelte:window on:keydown={onWindowKeydown} />
@@ -162,7 +203,7 @@
         id="compare-base"
         list="compare-refs-list"
         aria-label="Base ref"
-        placeholder={compare?.base ?? "default base"}
+        placeholder={shown?.result.base ?? "default base"}
         bind:this={baseInputEl}
         bind:value={baseInput}
         on:keydown={onRefKeydown}
@@ -179,7 +220,7 @@
       <button
         class:active={threeDot}
         aria-pressed={threeDot}
-        title={`${baseInput || compare?.base || "base"}...${headInput || "head"}`}
+        title={`${refBase}...${refHead}`}
         on:click={() => setThreeDot(true)}
       >
         since merge base
@@ -187,7 +228,7 @@
       <button
         class:active={!threeDot}
         aria-pressed={!threeDot}
-        title={`${baseInput || compare?.base || "base"}..${headInput || "head"}`}
+        title={`${refBase}..${refHead}`}
         on:click={() => setThreeDot(false)}
       >
         direct
@@ -198,13 +239,13 @@
 
   <div class="compare-subbar">
     {#if error}
-      <span class="compare-summary" aria-live="polite">{compare ? summaryText : "—"}</span>
-    {:else if busy && !compare}
-      <span class="compare-summary" aria-live="polite">Comparing {baseInput || "default base"}…{headInput}</span>
+      <span class="compare-summary" aria-live="polite">{shown ? summaryText : "—"}</span>
+    {:else if busy && !shown}
+      <span class="compare-summary" aria-live="polite">Comparing {query?.base || "default base"}…{query?.head ?? ""}</span>
     {:else}
       <span class="compare-summary" aria-live="polite">
         {summaryText}
-        {#if compare?.commitsTruncated}<em title="Only the most recent 1000 commits are shown">· truncated</em>{/if}
+        {#if shown?.result.commitsTruncated}<em title="Only the most recent 1000 commits are shown">· truncated</em>{/if}
       </span>
     {/if}
     <div class="file-diff-actions">
@@ -223,11 +264,11 @@
     {:else}
       <button class="collapse-btn" title="Collapse list" aria-label="Collapse list" on:click={() => (leftCollapsed = true)}>‹</button>
       {#if isEmptyCompare}
-        <p class="empty compare-empty">No differences — {headInput || compare?.head} is up to date with {compare?.base}.</p>
+        <p class="empty compare-empty">No differences — {shown?.query.head || shown?.result.head} is up to date with {shown?.result.base}.</p>
       {:else}
         <div class="compare-group">
-          <div class="compare-group-head">COMMITS ({compare?.commits.length ?? 0})</div>
-          {#each compare?.commits ?? [] as commit (commit.hash)}
+          <div class="compare-group-head">COMMITS ({shown?.result.commits.length ?? 0})</div>
+          {#each shown?.result.commits ?? [] as commit (commit.hash)}
             <div class="compare-commit-row" title={`${commit.subject} — ${commit.shortHash}`}>
               <strong>{commit.subject}</strong>
               <small>{commit.shortHash} · {commit.author} · {commit.relativeDate}</small>
@@ -237,16 +278,16 @@
           {/each}
         </div>
         <div class="compare-group">
-          <div class="compare-group-head" id="compare-files-head">FILES ({compare?.files.length ?? 0})</div>
+          <div class="compare-group-head" id="compare-files-head">FILES ({shown?.result.files.length ?? 0})</div>
           <div class="compare-file-list" role="listbox" aria-labelledby="compare-files-head" bind:this={fileListEl}>
-            {#each compare?.files ?? [] as change (change.path)}
+            {#each shown?.result.files ?? [] as change (change.path)}
               <button
                 class="commit-file-row"
                 role="option"
-                class:active={selectedFile?.path === change.path}
+                class:active={file?.path === change.path}
                 title={`${statusLabel(change.status)}: ${change.path}`}
-                aria-selected={selectedFile?.path === change.path}
-                on:click={() => selectFile(change)}
+                aria-selected={file?.path === change.path}
+                on:click={() => selectFile(change.path)}
                 on:keydown={onFileRowKeydown}
               >
                 <span class={`status-${change.status.toLowerCase()}`}>{change.status}</span>
@@ -264,16 +305,16 @@
   <div class="compare-right">
     {#if isEmptyCompare}
       <!-- Blank on purpose: nothing to review when head is up to date with base. -->
-    {:else if !selectedFile}
+    {:else if !file}
       <p class="empty centered">Select a file to see its diff</p>
     {:else}
       <div class="compare-file-header">
-        <span title={selectedFile.path}>{selectedFile.path}</span>
+        <span title={file.path}>{file.path}</span>
         {#if fileDiff && !fileDiff.binary && (addCount || delCount)}<em>+{addCount} −{delCount}</em>{/if}
       </div>
-      {#if fileError}
-        <p class="panel-error compare-error">{fileError}</p>
-      {:else if fileBusy}
+      {#if file.diff.status === "error"}
+        <p class="panel-error compare-error">{file.diff.error}</p>
+      {:else if file.diff.status === "loading"}
         <p class="empty centered">Loading diff…</p>
       {:else if fileDiff?.binary}
         <p class="diff-empty main-empty">No text diff available.</p>

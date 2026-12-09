@@ -30,7 +30,21 @@ pub struct BranchAudit {
     pub last_commit_unix: i64,
     pub last_commit_relative: String,
     pub worktree_path: Option<String>, // checked out in a linked worktree
-    pub classification: String, // "current" | "base" | "merged" | "squashMerged" | "gone" | "stale" | "active"
+    pub classification: Classification,
+}
+
+/// Why a branch is (or is not) a cleanup candidate. Variant order is the
+/// report's sort order; the JSON strings are what the frontend matches on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Classification {
+    Current,
+    Base,
+    Merged,
+    SquashMerged,
+    Gone,
+    Stale,
+    Active,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -94,17 +108,25 @@ pub(crate) fn branch_cleanup(
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or(0);
 
-    let trees: Vec<String> = rows.iter().map(|row| row.tree.clone()).collect();
+    // Probe first, so each audit is built complete, classification included.
+    let squashed: std::collections::HashSet<usize> = squash_probe_results(root, &base, &rows)
+        .into_iter()
+        .filter_map(|(index, is_squash)| is_squash.then_some(index))
+        .collect();
 
     let mut audits: Vec<BranchAudit> = rows
         .into_iter()
-        .map(|row| {
+        .enumerate()
+        .map(|(index, row)| {
             let is_base = row.name == base;
             let merged = row.ahead_of_base == 0;
+            let squash_merged = squashed.contains(&index);
             let stale = !row.current && now - row.last_commit_unix > stale_days as i64 * 86_400;
             let worktree_path = worktree_by_branch
                 .get(row.name.as_str())
                 .map(|path| path.to_string());
+            let classification =
+                classify_flags(row.current, is_base, merged, squash_merged, row.upstream_gone, stale);
             BranchAudit {
                 name: row.name,
                 current: row.current,
@@ -118,27 +140,19 @@ pub(crate) fn branch_cleanup(
                 ahead_of_base: row.ahead_of_base,
                 behind_base: row.behind_base,
                 merged,
-                squash_merged: false,
+                squash_merged,
                 stale,
                 last_commit_unix: row.last_commit_unix,
                 last_commit_relative: row.last_commit_relative,
                 worktree_path,
-                classification: String::new(),
+                classification,
             }
         })
         .collect();
 
-    for (index, is_squash) in squash_probe_results(root, &base, &audits, &trees) {
-        audits[index].squash_merged = is_squash;
-    }
-
-    for audit in &mut audits {
-        audit.classification = classify(audit).to_string();
-    }
-
     audits.sort_by(|a, b| {
-        classification_rank(&a.classification)
-            .cmp(&classification_rank(&b.classification))
+        a.classification
+            .cmp(&b.classification)
             .then_with(|| a.name.cmp(&b.name))
     });
 
@@ -149,34 +163,43 @@ pub(crate) fn branch_cleanup(
     })
 }
 
-/// Priority: current > base > merged > squashMerged > gone > stale > active.
-pub(crate) fn classify(audit: &BranchAudit) -> &'static str {
-    if audit.current {
-        "current"
-    } else if audit.is_base {
-        "base"
-    } else if audit.merged {
-        "merged"
-    } else if audit.squash_merged {
-        "squashMerged"
-    } else if audit.upstream_gone {
-        "gone"
-    } else if audit.stale {
-        "stale"
-    } else {
-        "active"
-    }
+/// The audit's own flags, classified; the report classifies while it builds
+/// each audit (`classify_flags`), so only tests need this form.
+#[cfg(test)]
+pub(crate) fn classify(audit: &BranchAudit) -> Classification {
+    classify_flags(
+        audit.current,
+        audit.is_base,
+        audit.merged,
+        audit.squash_merged,
+        audit.upstream_gone,
+        audit.stale,
+    )
 }
 
-fn classification_rank(classification: &str) -> u8 {
-    match classification {
-        "current" => 0,
-        "base" => 1,
-        "merged" => 2,
-        "squashMerged" => 3,
-        "gone" => 4,
-        "stale" => 5,
-        _ => 6, // active
+/// Priority: current > base > merged > squashMerged > gone > stale > active.
+fn classify_flags(
+    current: bool,
+    is_base: bool,
+    merged: bool,
+    squash_merged: bool,
+    upstream_gone: bool,
+    stale: bool,
+) -> Classification {
+    if current {
+        Classification::Current
+    } else if is_base {
+        Classification::Base
+    } else if merged {
+        Classification::Merged
+    } else if squash_merged {
+        Classification::SquashMerged
+    } else if upstream_gone {
+        Classification::Gone
+    } else if stale {
+        Classification::Stale
+    } else {
+        Classification::Active
     }
 }
 
@@ -334,16 +357,12 @@ fn for_each_ref_rows_legacy(root: &Path, base: &str) -> Result<Vec<RawBranchRow>
 /// ahead of base, not current/base), spread across a small thread pool.
 /// Measured: 150 branches / 100 unmerged went from 4.4s serial to 545ms at
 /// 8 threads (REVIEW-PERF.md §1.6).
-fn squash_probe_results(
-    root: &Path,
-    base: &str,
-    audits: &[BranchAudit],
-    trees: &[String],
-) -> Vec<(usize, bool)> {
-    let candidates: Vec<usize> = audits
+fn squash_probe_results(root: &Path, base: &str, rows: &[RawBranchRow]) -> Vec<(usize, bool)> {
+    // Not merged (ahead of base), not current, not the base itself.
+    let candidates: Vec<usize> = rows
         .iter()
         .enumerate()
-        .filter(|(_, audit)| !audit.merged && audit.ahead_of_base > 0 && !audit.current && !audit.is_base)
+        .filter(|(_, row)| row.ahead_of_base > 0 && !row.current && row.name != base)
         .map(|(index, _)| index)
         .collect();
     if candidates.is_empty() {
@@ -369,7 +388,7 @@ fn squash_probe_results(
                         .into_iter()
                         .map(|index| {
                             let is_squash =
-                                is_squash_merged(root, base, &audits[index].name, &trees[index])
+                                is_squash_merged(root, base, &rows[index].name, &rows[index].tree)
                                     .unwrap_or(false);
                             (index, is_squash)
                         })
@@ -434,7 +453,7 @@ mod tests {
             last_commit_unix: 0,
             last_commit_relative: String::new(),
             worktree_path: None,
-            classification: String::new(),
+            classification: Classification::Active,
         }
     }
 
@@ -450,8 +469,29 @@ mod tests {
     }
 
     #[test]
+    fn classification_serializes_to_the_same_strings() {
+        let all = [
+            Classification::Current,
+            Classification::Base,
+            Classification::Merged,
+            Classification::SquashMerged,
+            Classification::Gone,
+            Classification::Stale,
+            Classification::Active,
+        ];
+        assert_eq!(
+            serde_json::to_string(&all).unwrap(),
+            r#"["current","base","merged","squashMerged","gone","stale","active"]"#
+        );
+        // Declaration order is the report's sort order.
+        let mut shuffled = [all[6], all[3], all[0], all[5], all[1], all[4], all[2]];
+        shuffled.sort();
+        assert_eq!(shuffled, all);
+    }
+
+    #[test]
     fn classify_priority_order() {
-        assert_eq!(classify(&{ let mut a = base_audit(); a.current = true; a }), "current");
+        assert_eq!(classify(&{ let mut a = base_audit(); a.current = true; a }), Classification::Current);
         assert_eq!(
             classify(&{
                 let mut a = base_audit();
@@ -459,10 +499,10 @@ mod tests {
                 a.is_base = true;
                 a
             }),
-            "current"
+            Classification::Current
         );
-        assert_eq!(classify(&{ let mut a = base_audit(); a.is_base = true; a }), "base");
-        assert_eq!(classify(&{ let mut a = base_audit(); a.merged = true; a }), "merged");
+        assert_eq!(classify(&{ let mut a = base_audit(); a.is_base = true; a }), Classification::Base);
+        assert_eq!(classify(&{ let mut a = base_audit(); a.merged = true; a }), Classification::Merged);
         assert_eq!(
             classify(&{
                 let mut a = base_audit();
@@ -470,11 +510,11 @@ mod tests {
                 a.squash_merged = true;
                 a
             }),
-            "merged"
+            Classification::Merged
         );
         assert_eq!(
             classify(&{ let mut a = base_audit(); a.squash_merged = true; a }),
-            "squashMerged"
+            Classification::SquashMerged
         );
         assert_eq!(
             classify(&{
@@ -483,9 +523,9 @@ mod tests {
                 a.upstream_gone = true;
                 a
             }),
-            "squashMerged"
+            Classification::SquashMerged
         );
-        assert_eq!(classify(&{ let mut a = base_audit(); a.upstream_gone = true; a }), "gone");
+        assert_eq!(classify(&{ let mut a = base_audit(); a.upstream_gone = true; a }), Classification::Gone);
         assert_eq!(
             classify(&{
                 let mut a = base_audit();
@@ -493,10 +533,10 @@ mod tests {
                 a.stale = true;
                 a
             }),
-            "gone"
+            Classification::Gone
         );
-        assert_eq!(classify(&{ let mut a = base_audit(); a.stale = true; a }), "stale");
-        assert_eq!(classify(&base_audit()), "active");
+        assert_eq!(classify(&{ let mut a = base_audit(); a.stale = true; a }), Classification::Stale);
+        assert_eq!(classify(&base_audit()), Classification::Active);
     }
 
     #[test]
@@ -549,7 +589,7 @@ mod tests {
             .expect("feature/merged present");
         assert!(audit.merged);
         assert!(!audit.squash_merged);
-        assert_eq!(audit.classification, "merged");
+        assert_eq!(audit.classification, Classification::Merged);
     }
 
     #[test]
@@ -574,7 +614,7 @@ mod tests {
             .expect("feature/squash present");
         assert!(!audit.merged);
         assert!(audit.squash_merged);
-        assert_eq!(audit.classification, "squashMerged");
+        assert_eq!(audit.classification, Classification::SquashMerged);
     }
 
     #[test]
@@ -613,7 +653,7 @@ mod tests {
             .expect("feature/gone present");
         assert!(audit.upstream_gone);
         assert!(!audit.merged);
-        assert_eq!(audit.classification, "gone");
+        assert_eq!(audit.classification, Classification::Gone);
 
         fs::remove_dir_all(&clone_path).ok();
     }
@@ -644,7 +684,7 @@ mod tests {
             .expect("experiment/old present");
         assert!(!audit.merged);
         assert!(audit.stale);
-        assert_eq!(audit.classification, "stale");
+        assert_eq!(audit.classification, Classification::Stale);
     }
 
     #[test]

@@ -37,9 +37,29 @@ fn keychain_key() -> Option<String> {
     (output.status.success() && valid_key(&key)).then_some(key)
 }
 
-/// The key to use: the one saved in kGit's keychain item, else ANTHROPIC_API_KEY.
+/// Where the key in use came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeySource {
+    Keychain,
+    Environment,
+}
+
+/// The key to use and its source: the one saved in kGit's keychain item, else
+/// a valid ANTHROPIC_API_KEY. `api_key` and `ai_status` both read this, so the
+/// status shown is always the key a request would send.
+fn key_source() -> Option<(KeySource, String)> {
+    keychain_key()
+        .map(|key| (KeySource::Keychain, key))
+        .or_else(|| {
+            std::env::var("ANTHROPIC_API_KEY")
+                .ok()
+                .filter(|key| valid_key(key))
+                .map(|key| (KeySource::Environment, key))
+        })
+}
+
 fn api_key() -> Option<String> {
-    keychain_key().or_else(|| std::env::var("ANTHROPIC_API_KEY").ok().filter(|key| valid_key(key)))
+    key_source().map(|(_, key)| key)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -53,14 +73,15 @@ pub struct AiStatus {
 
 #[tauri::command(async)]
 pub fn ai_status() -> AiStatus {
-    let (has_key, source) = if keychain_key().is_some() {
-        (true, Some("keychain".to_string()))
-    } else if std::env::var("ANTHROPIC_API_KEY").ok().is_some_and(|key| valid_key(&key)) {
-        (true, Some("environment".to_string()))
-    } else {
-        (false, None)
-    };
-    AiStatus { has_key, source, model: DEFAULT_MODEL.to_string() }
+    status_from(key_source().map(|(source, _)| source))
+}
+
+fn status_from(source: Option<KeySource>) -> AiStatus {
+    let source = source.map(|source| match source {
+        KeySource::Keychain => "keychain".to_string(),
+        KeySource::Environment => "environment".to_string(),
+    });
+    AiStatus { has_key: source.is_some(), source, model: DEFAULT_MODEL.to_string() }
 }
 
 /// Saves (or, with an empty key, removes) the API key in the login keychain.
@@ -77,18 +98,15 @@ pub fn ai_set_key(key: String) -> Result<(), String> {
     if !valid_key(key) {
         return Err("That doesn't look like an API key (expected letters, digits, - and _).".to_string());
     }
-    let mut child = Command::new("security")
+    let child = Command::new("security")
         .arg("-i")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|err| format!("unable to reach the keychain: {err}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        writeln!(stdin, "add-generic-password -U -s {KEYCHAIN_SERVICE} -a {KEYCHAIN_ACCOUNT} -w {key}")
-            .map_err(|err| err.to_string())?;
-    }
-    let output = child.wait_with_output().map_err(|err| err.to_string())?;
+    let command = format!("add-generic-password -U -s {KEYCHAIN_SERVICE} -a {KEYCHAIN_ACCOUNT} -w {key}\n");
+    let output = wait_with_input(child, command.as_bytes()).map_err(|err| err.to_string())?;
     if keychain_key().as_deref() == Some(key) {
         Ok(())
     } else {
@@ -178,7 +196,7 @@ fn call_claude(model: &str, effort: &str, system: &str, user: &str, schema: &Val
         let config = format!(
             "header = \"x-api-key: {key}\"\nheader = \"anthropic-version: {API_VERSION}\"\nheader = \"anthropic-beta: {FALLBACK_BETA}\"\nheader = \"content-type: application/json\"\n"
         );
-        let mut child = Command::new("curl")
+        let child = Command::new("curl")
             .args(["-sS", "--max-time", "600", "-K", "-", "-w", "\n%{http_code}", "--data-binary"])
             .arg(format!("@{}", body_path.display()))
             .arg(API_URL)
@@ -187,10 +205,7 @@ fn call_claude(model: &str, effort: &str, system: &str, user: &str, schema: &Val
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|err| format!("unable to run curl: {err}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(config.as_bytes()).map_err(|err| err.to_string())?;
-        }
-        let output = child.wait_with_output().map_err(|err| err.to_string())?;
+        let output = wait_with_input(child, config.as_bytes()).map_err(|err| err.to_string())?;
         if !output.status.success() {
             return Err(format!("Couldn't reach the Claude API: {}", String::from_utf8_lossy(&output.stderr).trim()));
         }
@@ -415,6 +430,20 @@ mod tests {
         assert!(parse_response(200, r#"{"stop_reason":"refusal","content":[]}"#).unwrap_err().contains("declined"));
         assert!(parse_response(200, r#"{"stop_reason":"max_tokens","content":[]}"#).unwrap_err().contains("cut off"));
         assert!(parse_response(200, r#"{"stop_reason":"end_turn","content":[{"type":"text","text":"nope"}]}"#).is_err());
+    }
+
+    #[test]
+    fn ai_status_fields_agree() {
+        let json = |source| serde_json::to_value(status_from(source)).unwrap();
+        assert_eq!(
+            json(Some(KeySource::Keychain)),
+            json!({ "hasKey": true, "source": "keychain", "model": DEFAULT_MODEL })
+        );
+        assert_eq!(
+            json(Some(KeySource::Environment)),
+            json!({ "hasKey": true, "source": "environment", "model": DEFAULT_MODEL })
+        );
+        assert_eq!(json(None), json!({ "hasKey": false, "source": null, "model": DEFAULT_MODEL }));
     }
 
     #[test]
