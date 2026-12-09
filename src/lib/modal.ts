@@ -24,12 +24,36 @@ export function trapFocus(node: HTMLElement, opts: TrapFocusOptions = {}) {
     );
   }
 
+  // A disabled or unrendered match cannot take focus, so treat it as missing
+  // rather than letting focus silently go nowhere.
+  function usable(el: HTMLElement | null): HTMLElement | null {
+    if (!el || el.hasAttribute("disabled") || el.getClientRects().length === 0) return null;
+    return el;
+  }
+
+  // Focus the dialog itself: it must be focusable for that, but it is not a
+  // control, so making it focusable here adds no focus ring of its own.
+  function focusContainer() {
+    if (!node.hasAttribute("tabindex")) {
+      node.setAttribute("tabindex", "-1");
+      if (!node.style.outline) node.style.outline = "none";
+    }
+    node.focus();
+  }
+
   function focusInitial() {
-    const target =
-      (options.initial && node.querySelector<HTMLElement>(options.initial)) ||
-      focusableElements()[0] ||
-      node;
-    target.focus();
+    const match = options.initial ? node.querySelector<HTMLElement>(options.initial) : null;
+    if (match) {
+      const target = usable(match);
+      if (target) target.focus();
+      // The intended field exists but cannot take focus yet (e.g. disabled while
+      // the panel loads). Falling back to the first focusable element would land on
+      // the close button, where Enter/Space closes the dialog; hold focus on the
+      // dialog instead, so the panel can move it to the field once it is ready.
+      else focusContainer();
+      return;
+    }
+    (focusableElements()[0] || node).focus();
   }
 
   function onKeydown(event: KeyboardEvent) {
@@ -43,12 +67,15 @@ export function trapFocus(node: HTMLElement, opts: TrapFocusOptions = {}) {
     const first = items[0];
     const last = items[items.length - 1];
     const active = document.activeElement as HTMLElement | null;
+    // Focus on the dialog itself counts as outside its controls: Shift+Tab from it
+    // must not leave the dialog.
+    const outside = !active || active === node || !node.contains(active);
     if (event.shiftKey) {
-      if (active === first || !active || !node.contains(active)) {
+      if (active === first || outside) {
         event.preventDefault();
         last.focus();
       }
-    } else if (active === last || !active || !node.contains(active)) {
+    } else if (active === last || outside) {
       event.preventDefault();
       first.focus();
     }

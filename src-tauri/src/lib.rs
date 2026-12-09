@@ -15,6 +15,7 @@ mod gh;
 mod hub;
 mod maintenance;
 mod manage;
+mod operation;
 mod queries;
 mod rebase;
 mod watch;
@@ -94,6 +95,8 @@ pub struct RepositoryState {
     rebasing: bool,
     cherry_picking: bool,
     reverting: bool,
+    /// The operation the repository is paused in (see `operation::Markers::operation`).
+    operation: Option<operation::Operation>,
     files: Vec<FileStatus>,
     branches: Vec<Branch>,
     remotes: Vec<String>,
@@ -220,6 +223,7 @@ pub struct WorktreeStatus {
     rebasing: bool,
     cherry_picking: bool,
     reverting: bool,
+    operation: Option<operation::Operation>,
     files: Vec<FileStatus>,
 }
 
@@ -245,13 +249,15 @@ fn worktree_status(root: &Path, git_dir: &Path) -> Result<WorktreeStatus, String
             }
         }
     }
+    let markers = operation::markers(git_dir);
     Ok(WorktreeStatus {
         current_branch,
         head,
-        merging: git_dir.join("MERGE_HEAD").exists(),
-        rebasing: git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists(),
-        cherry_picking: git_dir.join("CHERRY_PICK_HEAD").exists(),
-        reverting: git_dir.join("REVERT_HEAD").exists(),
+        merging: markers.merge,
+        rebasing: markers.rebase,
+        cherry_picking: markers.cherry_pick,
+        reverting: markers.revert,
+        operation: markers.operation(),
         files: parse_status(&out),
     })
 }
@@ -354,6 +360,7 @@ fn repository_state(root: &Path) -> Result<RepositoryState, String> {
         rebasing: status.rebasing,
         cherry_picking: status.cherry_picking,
         reverting: status.reverting,
+        operation: status.operation,
         files: status.files,
         branches: refs.branches,
         remotes: remote_names(&remote_v),
@@ -555,10 +562,33 @@ fn run_action(root: &Path, action: &GitAction) -> Result<GitResult, String> {
     // mid-sequence by a conflict). An env var beats an inherited
     // `GIT_EDITOR`, which `-c core.editor=true` (kept on mergeContinue's own
     // args below) does not override.
-    if matches!(action.kind.as_str(), "mergeContinue" | "rebaseContinue") {
+    if action.kind == "rebaseSkip" {
+        // The skipped step's reword/squash-message amend must not run on
+        // whatever commit HEAD is after the skip.
+        rebase::drop_amend_for_skipped_step(root)?;
+    }
+    if runs_without_editor(&action.kind) {
         return Ok(run_git_env(root, &args, &[("GIT_EDITOR", "true")]));
     }
     Ok(run_git(root, &args))
+}
+
+/// Action kinds that continue a paused sequence and so may commit (and want
+/// a message for) the next step. A skip continues the sequence too, and a
+/// sequence started with `-e` would otherwise ask for an editor.
+fn runs_without_editor(kind: &str) -> bool {
+    matches!(
+        kind,
+        "mergeContinue"
+            | "rebaseContinue"
+            | "rebaseSkip"
+            | "cherryPickContinue"
+            | "cherryPickSkip"
+            | "revertContinue"
+            | "revertSkip"
+            | "amContinue"
+            | "amSkip"
+    )
 }
 
 /// Pull as two steps, fetch then merge (or rebase), instead of `git pull`:
@@ -747,12 +777,22 @@ fn apply_hunk_patch(root: &Path, patch: &str, mode: &str) -> Result<GitResult, S
 #[tauri::command(async)]
 fn set_repository_path(state: State<'_, AppState>, path: String) -> Result<RepositoryState, String> {
     let root = discover_repo_root(Path::new(&path))?;
-    *state
-        .repo_root
-        .lock()
-        .map_err(|_| "repository state lock is poisoned".to_string())? = root.clone();
+    open_root(&state, root)
+}
+
+/// Makes `root` the open repository: reads its state first, and only stores the root
+/// once that read succeeded, so a failed open leaves the previous repository active.
+pub(crate) fn open_root(state: &State<'_, AppState>, root: PathBuf) -> Result<RepositoryState, String> {
+    let repository = commit_root(&state.repo_root, root.clone())?;
     maintenance::start(&root);
-    get_repository_state(state)
+    Ok(repository)
+}
+
+/// The decision inside `open_root`, apart from Tauri's `State` so tests can drive it.
+fn commit_root(slot: &Mutex<PathBuf>, root: PathBuf) -> Result<RepositoryState, String> {
+    let repository = repository_state(&root)?;
+    *slot.lock().map_err(|_| "repository state lock is poisoned".to_string())? = root;
+    Ok(repository)
 }
 
 #[tauri::command(async)]
@@ -803,11 +843,8 @@ fn create_repository(state: State<'_, AppState>, path: String) -> Result<Reposit
     if !result.ok {
         return Err(result.stderr);
     }
-    *state
-        .repo_root
-        .lock()
-        .map_err(|_| "repository state lock is poisoned".to_string())? = discover_repo_root(&root)?;
-    get_repository_state(state)
+    let root = discover_repo_root(&root)?;
+    open_root(&state, root)
 }
 
 #[tauri::command(async)]
@@ -1039,21 +1076,35 @@ fn run_git_with_stdin(root: &Path, args: &[&str], stdin: &str) -> GitResult {
         .stderr(Stdio::piped())
         .spawn();
 
-    let mut child = match spawn {
+    let child = match spawn {
         Ok(child) => child,
         Err(err) => return command_error(err),
     };
 
-    if let Some(mut child_stdin) = child.stdin.take() {
-        if let Err(err) = child_stdin.write_all(stdin.as_bytes()) {
-            return command_error(err);
-        }
-    }
-
-    match child.wait_with_output() {
+    match wait_with_input(child, stdin.as_bytes()) {
         Ok(output) => result_from_output(output, true),
         Err(err) => command_error(err),
     }
+}
+
+/// Feeds `input` to the child's stdin on its own thread while the output is drained,
+/// then reaps it. A write error (git exited early) is not an error by itself: git's own
+/// output says why.
+pub(crate) fn wait_with_input(mut child: std::process::Child, input: &[u8]) -> std::io::Result<std::process::Output> {
+    let stdin = child.stdin.take();
+    std::thread::scope(|scope| {
+        let writer = stdin.map(|mut stdin| {
+            scope.spawn(move || {
+                // Dropping `stdin` at the end closes the pipe, so the child sees EOF.
+                let _ = stdin.write_all(input);
+            })
+        });
+        let output = child.wait_with_output();
+        if let Some(writer) = writer {
+            let _ = writer.join();
+        }
+        output
+    })
 }
 
 fn result_from_output(output: std::process::Output, refresh: bool) -> GitResult {
@@ -1075,6 +1126,28 @@ fn command_error(err: impl std::fmt::Display) -> GitResult {
         refresh: false,
     }
 }
+
+// Every `GitAction.kind` the backend accepts. The frontend's GIT_ACTION_KINDS
+// is checked against this list, so keep it in step with `action_args` and
+// `manage::extended_args`. Only tests read it on this side.
+#[cfg_attr(not(test), allow(dead_code))]
+// action-kinds:begin
+pub(crate) const ACTION_KINDS: &[&str] = &[
+    "stage", "unstage", "discard", "cleanUntracked", "commit", "commitAmend", "checkoutBranch", "createBranch",
+    "deleteBranch", "deleteBranchForce", "branchAt", "checkoutRemote", "checkoutCommit", "createTag", "deleteTag",
+    "fetch", "fetchAll", "pull", "pullMerge", "pullRebase", "push", "forcePush", "stashCreate", "stashApply", "stashPop",
+    "stashDrop", "merge", "rebase", "mergeContinue", "mergeAbort", "rebaseContinue", "rebaseAbort", "cherryPick",
+    "revert", "reset", "markResolved", "worktreeAdd", "worktreeRemove", "worktreeRemoveForce", "worktreePrune",
+    "renameBranch", "setUpstream", "unsetUpstream", "pushBranch", "deleteRemoteBranch", "pushTo", "stashBranch",
+    "mergeNoFf", "mergeFfOnly", "mergeSquash", "stashPush", "createAnnotatedTag", "pushTag", "pushAllTags",
+    "deleteRemoteTag", "addRemote", "removeRemote", "renameRemote", "setRemoteUrl", "fetchRemote", "worktreeLock",
+    "worktreeUnlock", "lfsInstall", "lfsTrack", "lfsUntrack", "lfsPull", "lfsFetch", "lfsPushAll", "lfsPrune",
+    "sparseSet", "sparseDisable", "sparseReapply", "submoduleUpdate", "submoduleSync", "submoduleAdd",
+    "submoduleDeinit", "submoduleRemove", "ignorePath", "discardAll",
+    "rebaseSkip", "cherryPickContinue", "cherryPickAbort", "cherryPickSkip", "revertContinue", "revertAbort",
+    "revertSkip", "amContinue", "amAbort", "amSkip",
+];
+// action-kinds:end
 
 /// What an action feeds git on stdin, for the actions whose `action_args`
 /// read it: a commit message, or one NUL-terminated pathspec.
@@ -1156,6 +1229,18 @@ fn action_args(action: &GitAction) -> Result<Vec<&str>, String> {
         "mergeAbort" => vec!["merge", "--abort"],
         "rebaseContinue" => vec!["rebase", "--continue"],
         "rebaseAbort" => vec!["rebase", "--abort"],
+        "rebaseSkip" => vec!["rebase", "--skip"],
+        // The same editor guard as mergeContinue: continuing commits the
+        // resolved step with git's prepared message.
+        "cherryPickContinue" => vec!["-c", "core.editor=true", "cherry-pick", "--continue"],
+        "cherryPickAbort" => vec!["cherry-pick", "--abort"],
+        "cherryPickSkip" => vec!["cherry-pick", "--skip"],
+        "revertContinue" => vec!["-c", "core.editor=true", "revert", "--continue"],
+        "revertAbort" => vec!["revert", "--abort"],
+        "revertSkip" => vec!["revert", "--skip"],
+        "amContinue" => vec!["am", "--continue"],
+        "amAbort" => vec!["am", "--abort"],
+        "amSkip" => vec!["am", "--skip"],
         "cherryPick" => vec!["cherry-pick", required(target, "target")?],
         "revert" => vec!["revert", "--no-edit", required(target, "target")?],
         "reset" => vec![
@@ -1843,6 +1928,35 @@ mirror\thttps://example.com/kgit.git (fetch)\n";
     }
 
     #[test]
+    fn every_listed_action_kind_is_known() {
+        for kind in ACTION_KINDS {
+            let action = action(kind);
+            if *kind == "ignorePath" {
+                // Handled in `manage::run_extended` (a file write), not by either arg builder.
+                assert!(matches!(manage::extended_args(&action), Ok(None)));
+                continue;
+            }
+            let extended = manage::extended_args(&action);
+            if let Err(err) = &extended {
+                assert!(!err.starts_with("unknown git action"), "{kind}: {err}");
+            }
+            if matches!(extended, Ok(Some(_)) | Err(_)) {
+                continue;
+            }
+            if let Err(err) = action_args(&action) {
+                assert!(!err.starts_with("unknown git action"), "{kind}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn action_kinds_are_unique() {
+        let unique: std::collections::HashSet<&str> = ACTION_KINDS.iter().copied().collect();
+        assert_eq!(unique.len(), ACTION_KINDS.len());
+        assert_eq!(ACTION_KINDS.len(), 89);
+    }
+
+    #[test]
     fn unknown_action_kind_is_rejected() {
         assert!(action_args(&action("rm -rf /")).is_err());
     }
@@ -2059,6 +2173,7 @@ mod git_integration_tests {
 
         let state = repository_state(repo.path()).unwrap();
         assert!(state.merging);
+        assert_eq!(state.operation, Some(operation::Operation::Merge));
         assert!(state
             .files
             .iter()
@@ -2766,6 +2881,230 @@ mod git_integration_tests {
         assert_eq!(repository_state(repo.path()).unwrap().head.len() >= 4, true);
     }
 
+    /// main and `feature` both change file.txt from "base"; HEAD is main.
+    /// Returns the hash of feature's commit.
+    fn diverged_file(root: &Path) -> String {
+        write_file(root, "file.txt", "base\n");
+        commit_all(root, "base");
+        run(root, &["checkout", "-b", "feature"]);
+        write_file(root, "file.txt", "theirs\n");
+        commit_all(root, "theirs");
+        let theirs = git(root, &["rev-parse", "HEAD"]).unwrap();
+        run(root, &["checkout", "main"]);
+        write_file(root, "file.txt", "ours\n");
+        commit_all(root, "ours");
+        theirs
+    }
+
+    #[test]
+    fn conflicting_cherry_pick_reports_the_operation() {
+        let repo = TempRepo::new();
+        let theirs = diverged_file(repo.path());
+        assert!(!run_git(repo.path(), &["cherry-pick", &theirs]).ok, "cherry-pick must conflict");
+        let state = repository_state(repo.path()).unwrap();
+        assert!(state.cherry_picking);
+        assert!(!state.merging && !state.rebasing && !state.reverting);
+        assert_eq!(state.operation, Some(operation::Operation::CherryPick));
+        let status = worktree_status(repo.path(), &git_dir(repo.path())).unwrap();
+        assert_eq!(status.operation, Some(operation::Operation::CherryPick));
+    }
+
+    #[test]
+    fn conflicting_revert_reports_the_operation() {
+        let repo = TempRepo::new();
+        write_file(repo.path(), "file.txt", "one\n");
+        commit_all(repo.path(), "one");
+        write_file(repo.path(), "file.txt", "two\n");
+        commit_all(repo.path(), "two");
+        write_file(repo.path(), "file.txt", "three\n");
+        commit_all(repo.path(), "three");
+        assert!(!run_git(repo.path(), &["revert", "--no-edit", "HEAD~1"]).ok, "revert must conflict");
+        let state = repository_state(repo.path()).unwrap();
+        assert!(state.reverting);
+        assert!(!state.merging && !state.rebasing && !state.cherry_picking);
+        assert_eq!(state.operation, Some(operation::Operation::Revert));
+    }
+
+    fn current_operation(root: &Path) -> Option<operation::Operation> {
+        repository_state(root).unwrap().operation
+    }
+
+    /// A conflicting cherry-pick of feature's commit onto main.
+    fn paused_cherry_pick(root: &Path) {
+        let theirs = diverged_file(root);
+        let mut pick = act("cherryPick");
+        pick.target = Some(theirs);
+        assert!(!run_action(root, &pick).unwrap().ok, "cherry-pick must conflict");
+        assert_eq!(current_operation(root), Some(operation::Operation::CherryPick));
+    }
+
+    /// A conflicting revert of the middle of three edits to one line.
+    fn paused_revert(root: &Path) {
+        for content in ["one", "two", "three"] {
+            write_file(root, "file.txt", &format!("{content}\n"));
+            commit_all(root, content);
+        }
+        let mut revert = act("revert");
+        revert.target = Some("HEAD~1".to_string());
+        assert!(!run_action(root, &revert).unwrap().ok, "revert must conflict");
+        assert_eq!(current_operation(root), Some(operation::Operation::Revert));
+    }
+
+    fn resolve_file(root: &Path) {
+        fs::write(root.join("file.txt"), "resolved\n").unwrap();
+        let mut stage = act("stage");
+        stage.path = Some("file.txt".to_string());
+        ok_action(root, &stage);
+    }
+
+    #[test]
+    fn conflicting_cherry_pick_can_be_aborted() {
+        let repo = TempRepo::new();
+        paused_cherry_pick(repo.path());
+        ok_action(repo.path(), &act("cherryPickAbort"));
+        assert_eq!(current_operation(repo.path()), None);
+        assert_eq!(head_subject(repo.path()), "ours");
+        assert_eq!(fs::read_to_string(repo.path().join("file.txt")).unwrap(), "ours\n");
+    }
+
+    #[test]
+    fn conflicting_cherry_pick_can_be_resolved_and_continued() {
+        let repo = TempRepo::new();
+        paused_cherry_pick(repo.path());
+        resolve_file(repo.path());
+        ok_action(repo.path(), &act("cherryPickContinue"));
+        assert_eq!(head_subject(repo.path()), "theirs");
+        assert_eq!(current_operation(repo.path()), None);
+        assert!(!repository_state(repo.path()).unwrap().cherry_picking);
+    }
+
+    #[test]
+    fn conflicting_cherry_pick_can_be_skipped() {
+        let repo = TempRepo::new();
+        paused_cherry_pick(repo.path());
+        ok_action(repo.path(), &act("cherryPickSkip"));
+        assert_eq!(current_operation(repo.path()), None);
+        assert_eq!(head_subject(repo.path()), "ours");
+    }
+
+    #[test]
+    fn conflicting_revert_can_be_aborted() {
+        let repo = TempRepo::new();
+        paused_revert(repo.path());
+        ok_action(repo.path(), &act("revertAbort"));
+        assert_eq!(current_operation(repo.path()), None);
+        assert_eq!(head_subject(repo.path()), "three");
+        assert_eq!(fs::read_to_string(repo.path().join("file.txt")).unwrap(), "three\n");
+    }
+
+    #[test]
+    fn conflicting_revert_can_be_resolved_and_continued() {
+        let repo = TempRepo::new();
+        paused_revert(repo.path());
+        resolve_file(repo.path());
+        ok_action(repo.path(), &act("revertContinue"));
+        assert_eq!(head_subject(repo.path()), "Revert \"two\"");
+        assert_eq!(current_operation(repo.path()), None);
+        assert!(!repository_state(repo.path()).unwrap().reverting);
+    }
+
+    #[test]
+    fn conflicting_revert_can_be_skipped() {
+        let repo = TempRepo::new();
+        paused_revert(repo.path());
+        ok_action(repo.path(), &act("revertSkip"));
+        assert_eq!(current_operation(repo.path()), None);
+        assert_eq!(head_subject(repo.path()), "three");
+    }
+
+    #[test]
+    fn every_continue_and_skip_runs_without_an_editor() {
+        for kind in [
+            "mergeContinue",
+            "rebaseContinue",
+            "rebaseSkip",
+            "cherryPickContinue",
+            "cherryPickSkip",
+            "revertContinue",
+            "revertSkip",
+            "amContinue",
+            "amSkip",
+        ] {
+            assert!(runs_without_editor(kind), "{kind} must run with GIT_EDITOR=true");
+        }
+        for kind in ["commit", "rebaseAbort", "cherryPickAbort", "revertAbort", "amAbort"] {
+            assert!(!runs_without_editor(kind), "{kind} does not continue a sequence");
+        }
+    }
+
+    #[test]
+    fn rebase_step_can_be_skipped() {
+        let repo = TempRepo::new();
+        diverged_file(repo.path());
+        run(repo.path(), &["checkout", "feature"]);
+        let mut rebase = act("rebase");
+        rebase.target = Some("main".to_string());
+        assert!(!run_action(repo.path(), &rebase).unwrap().ok, "rebase must conflict");
+        assert_eq!(current_operation(repo.path()), Some(operation::Operation::Rebase));
+        ok_action(repo.path(), &act("rebaseSkip"));
+        assert_eq!(current_operation(repo.path()), None);
+        // feature's only commit was skipped, so it now sits on main's tip.
+        assert_eq!(head_subject(repo.path()), "ours");
+        assert_eq!(repository_state(repo.path()).unwrap().current_branch.as_deref(), Some("feature"));
+    }
+
+    #[test]
+    fn paused_am_can_be_aborted() {
+        let repo = TempRepo::new();
+        let theirs = diverged_file(repo.path());
+        let patches = repo.path().join(".git").join("kgit-test-patches");
+        let patches_arg = patches.display().to_string();
+        run(repo.path(), &["format-patch", "-1", &theirs, "-o", &patches_arg]);
+        let patch = fs::read_dir(&patches).unwrap().next().unwrap().unwrap().path();
+        let applied = run_git(repo.path(), &["am", "-3", &patch.display().to_string()]);
+        assert!(!applied.ok, "am must conflict");
+
+        let state = repository_state(repo.path()).unwrap();
+        assert_eq!(state.operation, Some(operation::Operation::Am));
+        assert!(!state.rebasing, "a paused am is not a rebase");
+
+        ok_action(repo.path(), &act("amAbort"));
+        assert_eq!(current_operation(repo.path()), None);
+        assert_eq!(head_subject(repo.path()), "ours");
+    }
+
+    #[test]
+    fn stdin_larger_than_a_pipe_buffer_does_not_deadlock() {
+        let repo = TempRepo::new();
+        write_file(repo.path(), ".gitignore", "ignored/\n");
+        commit_all(repo.path(), "init");
+        let input: String = (0..20_000).map(|n| format!("ignored/file-{n}\n")).collect();
+        let root = repo.path().to_path_buf();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = run_git_with_stdin(&root, &["check-ignore", "--stdin", "--no-index"], &input);
+            let _ = sender.send(result);
+        });
+        let result = receiver
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("check-ignore with a large stdin must not deadlock");
+        assert!(result.ok, "{}", result.stderr);
+        assert_eq!(result.stdout.lines().count(), 20_000);
+    }
+
+    #[test]
+    fn stdin_write_failure_still_reports_gits_own_error() {
+        let repo = TempRepo::new();
+        write_file(repo.path(), "a.txt", "one\n");
+        commit_all(repo.path(), "init");
+        let input = "x".repeat(8 * 1024 * 1024);
+        let result = run_git_with_stdin(repo.path(), &["rev-parse", "--verify", "refs/heads/does-not-exist"], &input);
+        assert!(!result.ok);
+        assert_ne!(result.code, -1, "git ran and exited: {}", result.stderr);
+        assert!(!result.stderr.to_lowercase().contains("broken pipe"), "{}", result.stderr);
+        assert!(result.stderr.contains("fatal"), "expected git's own message, got: {}", result.stderr);
+    }
+
     #[test]
     fn applying_a_corrupt_hunk_fails_without_touching_the_index() {
         let repo = TempRepo::new();
@@ -3026,6 +3365,32 @@ prunable gitdir file points to non-existent location
 #[cfg(test)]
 mod state_tests {
     use super::*;
+
+    #[test]
+    fn a_failed_open_keeps_the_previous_root() {
+        let previous = TempRepo::new();
+        let slot = Mutex::new(previous.path().to_path_buf());
+        let not_a_repo = std::env::temp_dir().join(format!(
+            "kgit-not-a-repo-{}-{}",
+            std::process::id(),
+            REPO_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        fs::create_dir_all(&not_a_repo).unwrap();
+        let result = commit_root(&slot, not_a_repo.clone());
+        fs::remove_dir_all(&not_a_repo).ok();
+        assert!(result.is_err());
+        assert_eq!(*slot.lock().unwrap(), previous.path());
+    }
+
+    #[test]
+    fn a_successful_open_replaces_the_root() {
+        let previous = TempRepo::new();
+        let next = TempRepo::new();
+        let slot = Mutex::new(previous.path().to_path_buf());
+        let state = commit_root(&slot, next.path().to_path_buf()).unwrap();
+        assert_eq!(state.root, next.path().display().to_string());
+        assert_eq!(*slot.lock().unwrap(), next.path());
+    }
 
     #[test]
     fn graph_pages_line_up_without_gaps_or_overlap() {

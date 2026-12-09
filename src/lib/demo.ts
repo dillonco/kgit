@@ -13,11 +13,13 @@ import type {
   GhRepo,
   GhStatus,
   GitAction,
+  GitActionKind,
   GitResult,
   RebasePlan,
   RebaseStep,
   RemoteBranches,
   RefCompare,
+  RepoOperation,
   RepositoryState,
   StashEntry,
   Worktree,
@@ -150,8 +152,8 @@ const newDemoBranch = (name: string, current: boolean, upstream: string | null) 
 interface DemoState {
   root: string;
   currentBranch: string;
-  merging: boolean;
-  rebasing: boolean;
+  /** The operation the demo repository is paused in, if any. */
+  op: RepoOperation | null;
   files: FileStatus[];
   stashes: StashEntry[];
   tags: string[];
@@ -171,8 +173,7 @@ interface DemoState {
 const demo: DemoState = {
   root: "/Users/christine/dev/kgit",
   currentBranch: "feature/commit-details",
-  merging: false,
-  rebasing: false,
+  op: null,
   files: [
     file("src/App.svelte", ".", "M", "unstaged"),
     file("src/styles.css", "M", ".", "staged"),
@@ -531,6 +532,7 @@ function demoCloneTarget(path: string): CloneTarget {
   };
 }
 
+// The running clone's cancel handle; each clone clears it only while it still holds its own.
 let demoCloneCancelled: (() => void) | null = null;
 
 const demoClonePhases: [string, number][] = [
@@ -550,6 +552,7 @@ export function demoClone(
   const path = request.path.trim();
   if (!request.url.trim()) return Promise.reject(new Error("repository url must not be empty"));
   if (demoFolder(path)) return Promise.reject(new Error(`${path} already exists and is not an empty folder.`));
+  if (demoCloneCancelled) return Promise.reject(new Error("A clone is already running."));
   const steps: CloneProgress[] = [{ phase: "Connecting", percent: null, line: `Cloning into '${path}'...` }];
   for (const [phase, count] of demoClonePhases) {
     for (let i = 1; i <= count; i += 1) {
@@ -560,6 +563,9 @@ export function demoClone(
   }
   return new Promise((resolve, reject) => {
     let index = 0;
+    const release = () => {
+      if (demoCloneCancelled === cancel) demoCloneCancelled = null;
+    };
     const timer = setInterval(() => {
       if (index < steps.length) {
         onProgress?.(steps[index]);
@@ -567,15 +573,16 @@ export function demoClone(
         return;
       }
       clearInterval(timer);
-      demoCloneCancelled = null;
+      release();
       demo.root = path;
       resolve(repositoryState());
     }, 90);
-    demoCloneCancelled = () => {
+    const cancel = () => {
       clearInterval(timer);
-      demoCloneCancelled = null;
+      release();
       reject(new Error("Clone cancelled."));
     };
+    demoCloneCancelled = cancel;
   });
 }
 
@@ -594,10 +601,11 @@ function repositoryState(): RepositoryState {
     gitDir: `${demo.root}/.git`,
     currentBranch: demo.currentBranch,
     head: demoCommits[0].shortHash,
-    merging: demo.merging,
-    rebasing: demo.rebasing,
-    cherryPicking: false,
-    reverting: false,
+    merging: demo.op === "merge",
+    rebasing: demo.op === "rebase",
+    cherryPicking: demo.op === "cherryPick",
+    reverting: demo.op === "revert",
+    operation: demo.op,
     files: demo.files.map((entry) => ({ ...entry })),
     branches: demo.branches.map((entry) => ({ ...entry })),
     remotes: ["origin"],
@@ -678,8 +686,35 @@ function removeFile(path: string, group?: FileStatus["group"]) {
   demo.files = demo.files.filter((entry) => entry.path !== path || (group ? entry.group !== group : false));
 }
 
+const opNames: Record<RepoOperation, string> = {
+  merge: "merge",
+  rebase: "rebase",
+  am: "am",
+  cherryPick: "cherry-pick",
+  revert: "revert",
+};
+
+function hasConflicts() {
+  return demo.files.some((entry) => entry.group === "conflicted");
+}
+
+// Continue, abort or skip for a paused operation. Skip ends it like abort: the
+// demo has no queue of further commits to move on to.
+function resumeOperation(op: RepoOperation, step: "continue" | "abort" | "skip"): GitResult {
+  if (demo.op !== op) return fail(`no ${opNames[op]} in progress`);
+  if (step === "continue") {
+    if (hasConflicts()) return fail("cannot continue: unresolved conflicts remain");
+    demo.op = null;
+    return ok();
+  }
+  demo.op = null;
+  demo.files = demo.files.filter((entry) => entry.group !== "conflicted");
+  return ok();
+}
+
 function runAction(action: GitAction): GitResult {
-  switch (action.kind) {
+  const kind: GitActionKind = action.kind;
+  switch (kind) {
     case "stage": {
       if (action.path === ".") {
         demo.files = demo.files
@@ -716,12 +751,13 @@ function runAction(action: GitAction): GitResult {
         removeFile(target.path);
         demo.files = [...demo.files, file(target.path, "M", ".", "staged")];
       }
-      if (!demo.files.some((entry) => entry.group === "conflicted")) demo.merging = false;
+      // Like git, resolving the last conflict leaves the merge paused until continue or commit.
       return ok();
     }
     case "commit":
     case "commitAmend":
       demo.files = demo.files.filter((entry) => entry.group !== "staged");
+      if (kind === "commit" && demo.op === "merge" && !hasConflicts()) demo.op = null;
       return ok();
     case "checkoutBranch": {
       const branch = demo.branches.find((entry) => entry.name === action.branch);
@@ -802,27 +838,43 @@ function runAction(action: GitAction): GitResult {
         .filter((entry) => entry.name !== action.target)
         .map((entry, index) => ({ ...entry, name: `stash@{${index}}` }));
       return ok();
-    case "merge":
-      demo.merging = true;
-      demo.files = [...demo.files, file("src/lib/git.ts", "U", "U", "conflicted")];
-      return fail(`CONFLICT (content): merge conflict in src/lib/git.ts\nAutomatic merge failed; fix conflicts and then commit the result.`);
-    case "mergeContinue":
-      if (demo.files.some((entry) => entry.group === "conflicted")) {
-        return fail("cannot continue: unresolved conflicts remain");
+    case "merge": {
+      if (demo.op !== null) return fail("a merge or other operation is already in progress");
+      demo.op = "merge";
+      const path = "src/lib/git.ts";
+      if (!demo.files.some((entry) => entry.path === path && entry.group === "conflicted")) {
+        demo.files = [...demo.files, file(path, "U", "U", "conflicted")];
       }
-      demo.merging = false;
-      return ok();
+      return fail(`CONFLICT (content): merge conflict in ${path}\nAutomatic merge failed; fix conflicts and then commit the result.`);
+    }
+    case "mergeContinue":
+      return resumeOperation("merge", "continue");
     case "mergeAbort":
-      demo.merging = false;
-      demo.files = demo.files.filter((entry) => entry.group !== "conflicted");
-      return ok();
+      return resumeOperation("merge", "abort");
     case "rebaseContinue":
-      demo.rebasing = false;
-      return ok();
+      return resumeOperation("rebase", "continue");
     case "rebaseAbort":
-      demo.rebasing = false;
-      demo.files = demo.files.filter((entry) => entry.group !== "conflicted");
-      return ok();
+      return resumeOperation("rebase", "abort");
+    case "rebaseSkip":
+      return resumeOperation("rebase", "skip");
+    case "amContinue":
+      return resumeOperation("am", "continue");
+    case "amAbort":
+      return resumeOperation("am", "abort");
+    case "amSkip":
+      return resumeOperation("am", "skip");
+    case "cherryPickContinue":
+      return resumeOperation("cherryPick", "continue");
+    case "cherryPickAbort":
+      return resumeOperation("cherryPick", "abort");
+    case "cherryPickSkip":
+      return resumeOperation("cherryPick", "skip");
+    case "revertContinue":
+      return resumeOperation("revert", "continue");
+    case "revertAbort":
+      return resumeOperation("revert", "abort");
+    case "revertSkip":
+      return resumeOperation("revert", "skip");
     case "worktreeAdd": {
       const path = action.path?.trim();
       if (!path) return fail("worktree path is required");
@@ -898,9 +950,53 @@ function runAction(action: GitAction): GitResult {
     case "revert":
     case "reset":
       return ok();
-    default:
-      // Actions added after the demo was written succeed without changing it.
+    // Accepted without changing the demo state: the UI around them still
+    // works, and nothing it shows depends on their effect.
+    case "renameBranch":
+    case "setUpstream":
+    case "unsetUpstream":
+    case "pushBranch":
+    case "deleteRemoteBranch":
+    case "pushTo":
+    case "stashBranch":
+    case "mergeNoFf":
+    case "mergeFfOnly":
+    case "mergeSquash":
+    case "stashPush":
+    case "createAnnotatedTag":
+    case "pushTag":
+    case "pushAllTags":
+    case "deleteRemoteTag":
+    case "addRemote":
+    case "removeRemote":
+    case "renameRemote":
+    case "setRemoteUrl":
+    case "fetchRemote":
+    case "worktreeLock":
+    case "worktreeUnlock":
+    case "lfsInstall":
+    case "lfsTrack":
+    case "lfsUntrack":
+    case "lfsPull":
+    case "lfsFetch":
+    case "lfsPushAll":
+    case "lfsPrune":
+    case "sparseSet":
+    case "sparseDisable":
+    case "sparseReapply":
+    case "submoduleUpdate":
+    case "submoduleSync":
+    case "submoduleAdd":
+    case "submoduleDeinit":
+    case "submoduleRemove":
+    case "ignorePath":
+    case "discardAll":
       return ok();
+    default: {
+      // A kind added to GIT_ACTION_KINDS fails to compile here until the demo decides on it.
+      const unreachable: never = kind;
+      return fail(`unknown git action: ${String(unreachable)}`);
+    }
   }
 }
 
@@ -1017,7 +1113,7 @@ function rebasePlan(base: string | null): RebasePlan {
     mergeBase: demoCommits[baseIndex]?.hash ?? null,
     commits,
     clean: demo.files.length === 0,
-    inProgress: demo.merging || demo.rebasing,
+    inProgress: demo.op !== null,
     currentBranch: demo.currentBranch,
     upstream: currentBranchEntry?.upstream ?? null,
   };
@@ -1047,7 +1143,7 @@ function dedupeFiles(files: CommitFileChange[]): CommitFileChange[] {
 // pick/reword/squash/fixup/drop + reorder, and relink the result onto
 // `base`. `steps` is oldest-first, matching the todo-file contract.
 function runInteractiveRebase(base: string, steps: RebaseStep[]): GitResult {
-  if (demo.merging || demo.rebasing) return fail("a rebase or merge is already in progress");
+  if (demo.op !== null) return fail("a rebase or merge is already in progress");
   if (demo.files.length > 0) return fail("commit or stash your changes before rebasing");
 
   const baseIndex = resolveDemoRefIndex(base);

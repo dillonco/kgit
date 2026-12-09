@@ -1,8 +1,28 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import {
+    afterForceDelete,
+    afterForceRemove,
+    afterRestore,
+    attempt,
+    buildSections,
+    canClose,
+    confirmCopy,
+    defaultSelection,
+    deletableClassification,
+    doneSummary,
+    initialState,
+    isBusy,
+    lineKey,
+    primaryLabel,
+    reportOf,
+    runPlan,
+    transition,
+  } from "./cleanupFlow";
+  import type { CleanupEvent, CleanupState, Plan, ResultLine } from "./cleanupFlow";
   import { getBranchCleanup, runGitAction } from "./git";
   import { trapFocus } from "./modal";
-  import type { BranchAudit, BranchCleanupReport, RepositoryState, Worktree } from "./types";
+  import type { BranchAudit, RepositoryState } from "./types";
 
   export let state: RepositoryState;
   export let staleDays: number;
@@ -10,36 +30,25 @@
   export let onClose: () => void;
   export let onDone: (summary: string) => Promise<void> | void;
 
-  type SectionKey = "merged" | "squashMerged" | "gone" | "stale" | "active" | "kept";
-  type Section = { key: SectionKey; title: string; rows: BranchAudit[] };
-  type Phase = "ready" | "confirm" | "running" | "result";
-
-  type ResultLine = {
-    kind: "branch" | "worktree";
-    id: string;
-    ok: boolean;
-    detail: string;
-    head?: string;
-    restored?: boolean;
-    canForceDelete?: boolean;
-    canForceRemove?: boolean;
-    confirmingForceRemove?: boolean;
-  };
-
-  let report: BranchCleanupReport | null = null;
+  let flow: CleanupState = initialState;
+  // What the select shows. Follows the loaded report; reset to it when a re-audit fails.
   let base = guessBase(state.branches);
-  let error = "";
-  let busy = false;
-  let loaded = false;
-  let phase: Phase = "ready";
+  // The base the last audit asked for (null = let the backend choose), for "Try again".
+  let requestedBase: string | null = null;
   let selected = new Set<string>();
   let worktreeSelected = new Set<string>();
   let lastClickedName: string | null = null;
-  let results: ResultLine[] = [];
 
   onMount(() => {
     void loadReport(null);
   });
+
+  function dispatch(event: CleanupEvent): boolean {
+    const next = transition(flow, event);
+    if (next === flow) return false;
+    flow = next;
+    return true;
+  }
 
   function guessBase(branches: RepositoryState["branches"]): string {
     return (
@@ -52,72 +61,44 @@
   }
 
   async function loadReport(nextBase: string | null) {
-    error = "";
-    busy = true;
+    if (flow.kind !== "auditing" && !dispatch({ type: "auditStarted" })) return;
+    requestedBase = nextBase;
+    if (nextBase !== null) base = nextBase;
     try {
       const next = await getBranchCleanup(nextBase, staleDays);
-      report = next;
+      if (!dispatch({ type: "auditLoaded", report: next })) return;
       base = next.base;
       const defaults = defaultSelection(next, state.worktrees);
       selected = defaults.branches;
       worktreeSelected = defaults.worktrees;
-      loaded = true;
-      phase = "ready";
     } catch (err) {
-      error = String(err);
-    } finally {
-      busy = false;
+      if (!dispatch({ type: "auditFailed", error: String(err) })) return;
+      // The select must show the base whose report is on screen, not the one that failed.
+      if (flow.kind === "auditFailed" && flow.previous) base = flow.previous.base;
     }
   }
 
-  function deletableClassification(classification: string): boolean {
-    return classification === "merged" || classification === "squashMerged" || classification === "gone";
+  function retryAudit() {
+    if (flow.kind !== "auditFailed") return;
+    void loadReport(flow.previous ? flow.previous.base : requestedBase);
   }
 
-  function defaultSelection(r: BranchCleanupReport, worktrees: Worktree[]): { branches: Set<string>; worktrees: Set<string> } {
-    const branchSel = new Set(r.branches.filter((b) => deletableClassification(b.classification)).map((b) => b.name));
-    const worktreeSel = new Set<string>();
-    for (const wt of worktrees) {
-      if (wt.main || wt.current) continue;
-      if (wt.prunable || (wt.branch && branchSel.has(wt.branch))) worktreeSel.add(wt.path);
-    }
-    return { branches: branchSel, worktrees: worktreeSel };
-  }
+  $: busy = isBusy(flow);
+  $: closable = canClose(flow);
+  // Selection and the base select only change while nothing is pending, confirmed or done.
+  $: locked = flow.kind !== "ready";
+  $: report = reportOf(flow);
+  $: reportBase = report?.base ?? base;
+  $: resultLines = flow.kind === "result" ? flow.lines : [];
+  $: auditError = flow.kind === "auditFailed" ? flow.error : "";
+  $: runError = flow.kind === "result" ? (flow.error ?? "") : "";
 
   $: deletableNames = new Set((report?.branches ?? []).filter((b) => deletableClassification(b.classification)).map((b) => b.name));
   $: worktreeCandidates = (state.worktrees ?? []).filter(
     (w) => !w.main && !w.current && (w.prunable || (w.branch && deletableNames.has(w.branch))),
   );
 
-  $: sections = buildSections(report, base, staleDays);
-
-  function buildSections(r: BranchCleanupReport | null, activeBase: string, days: number): Section[] {
-    if (!r) return [];
-    const groups: Record<SectionKey, BranchAudit[]> = {
-      merged: [],
-      squashMerged: [],
-      gone: [],
-      stale: [],
-      active: [],
-      kept: [],
-    };
-    for (const audit of r.branches) {
-      if (audit.classification === "current" || audit.classification === "base") groups.kept.push(audit);
-      else if (audit.classification === "merged") groups.merged.push(audit);
-      else if (audit.classification === "squashMerged") groups.squashMerged.push(audit);
-      else if (audit.classification === "gone") groups.gone.push(audit);
-      else if (audit.classification === "stale") groups.stale.push(audit);
-      else groups.active.push(audit);
-    }
-    return [
-      { key: "merged", title: `SAFE TO DELETE · merged into ${activeBase}`, rows: groups.merged },
-      { key: "squashMerged", title: `SQUASH-MERGED · same changes are on ${activeBase}`, rows: groups.squashMerged },
-      { key: "gone", title: "UPSTREAM GONE · remote branch was deleted", rows: groups.gone },
-      { key: "stale", title: `STALE · no commits in ${days} days`, rows: groups.stale },
-      { key: "active", title: "ACTIVE", rows: groups.active },
-      { key: "kept", title: "KEPT", rows: groups.kept },
-    ];
-  }
+  $: sections = buildSections(report, staleDays);
 
   $: flatBranches = sections.flatMap((section) => section.rows);
   $: nothingRecommended =
@@ -130,43 +111,14 @@
 
   $: selectedAudits = flatBranches.filter((audit) => selected.has(audit.name));
   $: selectedWorktreeRows = worktreeCandidates.filter((w) => worktreeSelected.has(w.path));
+  $: livePlan = { branches: selectedAudits, worktrees: selectedWorktreeRows };
+  // While confirming or running, copy describes the frozen plan, not the live selection.
+  $: shownPlan = flow.kind === "confirming" || flow.kind === "running" ? flow.plan : livePlan;
   $: safeCount = selectedAudits.filter((audit) => audit.merged).length;
   $: forceCount = selectedAudits.length - safeCount;
   $: totalSelected = selectedAudits.length + selectedWorktreeRows.length;
   $: needsWorktreeConfirm = selectedWorktreeRows.some((w) => !w.prunable);
   $: mustConfirm = forceCount > 0 || needsWorktreeConfirm || confirmRisky;
-
-  function branchWord(n: number): string {
-    return n === 1 ? "Branch" : "Branches";
-  }
-  function worktreeWord(n: number): string {
-    return n === 1 ? "Worktree" : "Worktrees";
-  }
-
-  function primaryLabel(): string {
-    if (selectedAudits.length > 0 && selectedWorktreeRows.length > 0) {
-      return `Delete ${selectedAudits.length} ${branchWord(selectedAudits.length)} and ${selectedWorktreeRows.length} ${worktreeWord(selectedWorktreeRows.length)}`;
-    }
-    if (selectedAudits.length > 0) return `Delete ${selectedAudits.length} ${branchWord(selectedAudits.length)}`;
-    if (selectedWorktreeRows.length > 0) return `Remove ${selectedWorktreeRows.length} ${worktreeWord(selectedWorktreeRows.length)}`;
-    return "Delete Selected";
-  }
-
-  function confirmCopy(): string {
-    const forced = selectedAudits.filter((audit) => !audit.merged).map((audit) => audit.name);
-    let text: string;
-    if (forced.length === 0) {
-      text = `Delete ${selectedAudits.length} merged ${branchWord(selectedAudits.length).toLowerCase()}? Their commits stay on ${base}; you can restore any of them from the result list.`;
-    } else {
-      text = `Delete ${selectedAudits.length} ${branchWord(selectedAudits.length).toLowerCase()}? ${forced.length} ${forced.length === 1 ? "is" : "are"} not merged into ${base} and will be force-deleted: ${forced.join(", ")}. Their tips are kept for restore below.`;
-    }
-    if (selectedWorktreeRows.length === 1) {
-      text += ` The worktree at ${selectedWorktreeRows[0].path} will be removed.`;
-    } else if (selectedWorktreeRows.length > 1) {
-      text += ` ${selectedWorktreeRows.length} worktrees will be removed: ${selectedWorktreeRows.map((w) => w.path).join(", ")}.`;
-    }
-    return text;
-  }
 
   function upstreamLine(audit: BranchAudit): string {
     if (!audit.upstream) return "no upstream";
@@ -186,11 +138,8 @@
     }
   }
 
-  function shortSha(sha: string | undefined): string {
-    return (sha ?? "").slice(0, 7);
-  }
-
   function toggleBranch(name: string, event: MouseEvent) {
+    if (locked) return;
     const disabled = flatBranches.find((a) => a.name === name);
     if (!disabled || disabled.current || disabled.isBase) return;
     const willSelect = !selected.has(name);
@@ -219,6 +168,7 @@
   }
 
   function toggleWorktree(path: string) {
+    if (locked) return;
     const next = new Set(worktreeSelected);
     if (next.has(path)) next.delete(path);
     else next.add(path);
@@ -226,6 +176,7 @@
   }
 
   function setSectionSelection(rows: BranchAudit[], value: boolean) {
+    if (locked) return;
     const next = new Set(selected);
     for (const row of rows) {
       if (row.current || row.isBase) continue;
@@ -236,135 +187,86 @@
   }
 
   function setWorktreeSelection(value: boolean) {
+    if (locked) return;
     worktreeSelected = value ? new Set(worktreeCandidates.map((w) => w.path)) : new Set();
   }
 
   function clickPrimary() {
-    if (busy || totalSelected === 0) return;
-    if (mustConfirm) phase = "confirm";
-    else void runDeletion();
+    if (flow.kind !== "ready" || totalSelected === 0) return;
+    const plan: Plan = { branches: [...selectedAudits], worktrees: [...selectedWorktreeRows] };
+    if (mustConfirm) dispatch({ type: "confirmRequested", plan });
+    else void runDeletion(plan);
   }
 
   function cancelConfirm() {
-    phase = "ready";
+    dispatch({ type: "confirmCancelled" });
   }
 
-  async function runDeletion() {
-    const branchPlan = [...selectedAudits];
-    const worktreePlan = [...selectedWorktreeRows];
-    phase = "running";
-    busy = true;
-    error = "";
-    const lines: ResultLine[] = [];
-
-    if (worktreePlan.some((w) => w.prunable)) {
-      await runGitAction({ kind: "worktreePrune" });
-    }
-
-    for (const wt of worktreePlan) {
-      if (wt.prunable) {
-        lines.push({ kind: "worktree", id: wt.path, ok: true, detail: "pruned" });
-        continue;
-      }
-      const result = await runGitAction({ kind: "worktreeRemove", path: wt.path });
-      if (result.ok) {
-        lines.push({ kind: "worktree", id: wt.path, ok: true, detail: "removed" });
-      } else {
-        const dirty = /modified or untracked files|locked working tree|use --force/i.test(result.stderr);
-        lines.push({
-          kind: "worktree",
-          id: wt.path,
-          ok: false,
-          detail: (result.stderr || result.stdout || "Remove failed").split("\n")[0],
-          canForceRemove: dirty,
-        });
-      }
-    }
-
-    for (const audit of branchPlan) {
-      const kind = audit.merged ? "deleteBranch" : "deleteBranchForce";
-      const result = await runGitAction({ kind, branch: audit.name });
-      if (result.ok) {
-        lines.push({ kind: "branch", id: audit.name, ok: true, detail: `deleted (was ${shortSha(audit.head)})`, head: audit.head });
-      } else {
-        const notMerged = /not fully merged/i.test(result.stderr);
-        lines.push({
-          kind: "branch",
-          id: audit.name,
-          ok: false,
-          detail: (result.stderr || result.stdout || "Delete failed").split("\n")[0],
-          head: audit.head,
-          canForceDelete: notMerged,
-        });
-      }
-    }
-
-    results = lines;
-    busy = false;
-    phase = "result";
+  /** From `confirming` runs the frozen plan; from `ready` runs `plan`. A second call while running is a no-op. */
+  async function runDeletion(plan?: Plan) {
+    if (!dispatch({ type: "runStarted", plan }) || flow.kind !== "running") return;
+    const outcome = await runPlan(flow.plan, runGitAction);
+    if (outcome.error === undefined) dispatch({ type: "runFinished", lines: outcome.lines });
+    else dispatch({ type: "runFailed", lines: outcome.lines, error: outcome.error });
   }
 
-  async function restoreBranch(line: ResultLine) {
-    const result = await runGitAction({ kind: "createBranch", branch: line.id, target: line.head });
-    results = results.map((entry) =>
-      entry !== line
-        ? entry
-        : result.ok
-          ? { ...entry, restored: true }
-          : { ...entry, detail: `${entry.detail} — restore failed: ${(result.stderr || result.stdout).split("\n")[0]}` },
-    );
+  function lineFor(kind: ResultLine["kind"], id: string): ResultLine | undefined {
+    if (flow.kind !== "result") return undefined;
+    const key = lineKey({ kind, id });
+    return flow.lines.find((line) => lineKey(line) === key);
   }
 
-  async function forceDeleteRetry(line: ResultLine) {
-    const result = await runGitAction({ kind: "deleteBranchForce", branch: line.id });
-    results = results.map((entry) =>
-      entry !== line
-        ? entry
-        : result.ok
-          ? { ...entry, ok: true, detail: `deleted (was ${shortSha(entry.head)})`, canForceDelete: false }
-          : { ...entry, detail: (result.stderr || result.stdout || "Delete failed").split("\n")[0] },
-    );
+  function setLine(line: ResultLine) {
+    dispatch({ type: "lineChanged", line });
   }
 
-  function requestForceRemove(line: ResultLine) {
-    results = results.map((entry) => (entry === line ? { ...entry, confirmingForceRemove: true } : entry));
+  async function restoreBranch(id: string) {
+    const line = lineFor("branch", id);
+    if (!line || line.kind !== "branch" || line.state !== "deleted") return;
+    const head = line.head;
+    setLine({ ...line, state: "restoring" });
+    // branchAt, not createBranch: restoring must not check the branch out.
+    const outcome = await attempt(() => runGitAction({ kind: "branchAt", branch: id, target: head }), "Restore failed");
+    setLine(afterRestore(id, head, outcome));
   }
 
-  function cancelForceRemove(line: ResultLine) {
-    results = results.map((entry) => (entry === line ? { ...entry, confirmingForceRemove: false } : entry));
+  async function forceDeleteRetry(id: string) {
+    const line = lineFor("branch", id);
+    if (!line || line.kind !== "branch" || line.state !== "failed" || !line.canForce || line.forcing) return;
+    const head = line.head;
+    setLine({ ...line, forcing: true });
+    const outcome = await attempt(() => runGitAction({ kind: "deleteBranchForce", branch: id }), "Delete failed");
+    setLine(afterForceDelete(id, head, outcome));
   }
 
-  async function forceRemoveConfirm(line: ResultLine) {
-    const result = await runGitAction({ kind: "worktreeRemoveForce", path: line.id });
-    results = results.map((entry) =>
-      entry !== line
-        ? entry
-        : result.ok
-          ? { ...entry, ok: true, detail: "removed", canForceRemove: false, confirmingForceRemove: false }
-          : { ...entry, detail: (result.stderr || result.stdout || "Remove failed").split("\n")[0], confirmingForceRemove: false },
-    );
+  function requestForceRemove(id: string) {
+    const line = lineFor("worktree", id);
+    if (!line || line.kind !== "worktree" || line.state !== "failed" || !line.canForce || line.force !== "idle") return;
+    setLine({ ...line, force: "confirming" });
   }
 
-  function buildDoneSummary(lines: ResultLine[]): string {
-    const branchesDeleted = lines.filter((l) => l.kind === "branch" && l.ok).length;
-    const worktreesDone = lines.filter((l) => l.kind === "worktree" && l.ok).length;
-    const failed = lines.filter((l) => !l.ok).length;
-    const parts: string[] = [];
-    if (branchesDeleted) parts.push(`deleted ${branchesDeleted} branch${branchesDeleted === 1 ? "" : "es"}`);
-    if (worktreesDone) parts.push(`removed ${worktreesDone} worktree${worktreesDone === 1 ? "" : "s"}`);
-    let text = parts.length ? parts.join(" and ") : "nothing changed";
-    text = text.charAt(0).toUpperCase() + text.slice(1);
-    if (failed) text += ` · ${failed} failed`;
-    return text;
+  function cancelForceRemove(id: string) {
+    const line = lineFor("worktree", id);
+    if (!line || line.kind !== "worktree" || line.state !== "failed" || line.force !== "confirming") return;
+    setLine({ ...line, force: "idle" });
+  }
+
+  async function forceRemoveConfirm(id: string) {
+    const line = lineFor("worktree", id);
+    if (!line || line.kind !== "worktree" || line.state !== "failed" || line.force !== "confirming") return;
+    setLine({ ...line, force: "running" });
+    const outcome = await attempt(() => runGitAction({ kind: "worktreeRemoveForce", path: id }), "Remove failed");
+    setLine(afterForceRemove(id, outcome));
   }
 
   let finished = false;
 
   function requestClose() {
-    if (busy) return;
-    if (phase === "result" && !finished) {
+    if (!canClose(flow)) return;
+    const summary = doneSummary(flow);
+    if (summary !== null && !finished) {
       finished = true;
-      void onDone(buildDoneSummary(results));
+      void onDone(summary);
     }
     onClose();
   }
@@ -372,12 +274,9 @@
   function onKey(event: KeyboardEvent) {
     if (event.defaultPrevented) return;
     if (event.key === "Escape") {
-      if (busy) {
-        event.preventDefault();
-        return;
-      }
       event.preventDefault();
-      if (phase === "confirm") {
+      if (!canClose(flow)) return;
+      if (flow.kind === "confirming") {
         cancelConfirm();
         return;
       }
@@ -386,10 +285,11 @@
     }
     if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
       event.preventDefault();
-      if (busy) return;
-      if (phase === "ready") clickPrimary();
-      else if (phase === "confirm") void runDeletion();
-      else if (phase === "result") requestClose();
+      // A held ⌘↩ must not walk ready → confirm → run in one press.
+      if (event.repeat) return;
+      if (flow.kind === "ready") clickPrimary();
+      else if (flow.kind === "confirming") void runDeletion();
+      else if (flow.kind === "result") requestClose();
     }
   }
 </script>
@@ -410,11 +310,17 @@
   >
     <div class="panel-title">
       <h1 id="cleanup-title">Clean up branches</h1>
-      <button type="button" title="Close" aria-label="Close" on:click={requestClose} disabled={busy}>×</button>
+      <button type="button" title="Close" aria-label="Close" on:click={requestClose} disabled={!closable}>×</button>
     </div>
     {#if busy}<div class="busy-bar" aria-hidden="true"></div>{/if}
     <div class="modal-body">
-      {#if error}<p class="panel-error" role="alert">{error}</p>{/if}
+      {#if auditError}
+        <p class="panel-error" role="alert">
+          {auditError}
+          <button type="button" on:click={retryAudit}>Try again</button>
+        </p>
+      {/if}
+      {#if runError}<p class="panel-error" role="alert">{runError}</p>{/if}
 
       <div class="cleanup-head">
         <div class="field">
@@ -422,7 +328,7 @@
           <select
             id="cleanup-base"
             value={base}
-            disabled={busy}
+            disabled={flow.kind !== "ready" && flow.kind !== "auditFailed"}
             on:change={(event) => void loadReport((event.target as HTMLSelectElement).value)}
           >
             {#each state.branches as branch (branch.name)}
@@ -433,9 +339,7 @@
         <p class="stale-note">stale after {staleDays} days · change in Settings</p>
       </div>
 
-      {#if !report}
-        <p class="empty">Auditing {state.branches.length} branch{state.branches.length === 1 ? "" : "es"} against {base}…</p>
-      {:else if phase === "result"}
+      {#if flow.kind === "result"}
         <table class="cleanup-table result-table">
           <thead>
             <tr>
@@ -445,25 +349,25 @@
             </tr>
           </thead>
           <tbody>
-            {#each results as line (line.kind + ":" + line.id)}
+            {#each resultLines as line (lineKey(line))}
               <tr>
-                <td class="status-cell">{line.ok ? "✓" : "✗"}</td>
+                <td class="status-cell">{line.state === "failed" ? "✗" : "✓"}</td>
                 <td>
                   <strong>{line.id}</strong>
-                  <small>{line.detail}{line.restored ? " — restored" : ""}</small>
+                  <small>{line.detail}</small>
                 </td>
                 <td class="action-cell">
-                  {#if line.ok && line.kind === "branch" && line.head && !line.restored}
-                    <button type="button" on:click={() => restoreBranch(line)}>Restore</button>
-                  {:else if !line.ok && line.canForceDelete}
-                    <button type="button" class="danger-fill" on:click={() => forceDeleteRetry(line)}>Force delete</button>
-                  {:else if !line.ok && line.canForceRemove && !line.confirmingForceRemove}
-                    <button type="button" class="danger-fill" on:click={() => requestForceRemove(line)}>Force remove</button>
-                  {:else if line.confirmingForceRemove}
+                  {#if line.kind === "branch" && (line.state === "deleted" || line.state === "restoring")}
+                    <button type="button" on:click={() => restoreBranch(line.id)} disabled={line.state === "restoring"}>Restore</button>
+                  {:else if line.kind === "branch" && line.state === "failed" && line.canForce}
+                    <button type="button" class="danger-fill" on:click={() => forceDeleteRetry(line.id)} disabled={line.forcing}>Force delete</button>
+                  {:else if line.kind === "worktree" && line.state === "failed" && line.canForce && line.force === "idle"}
+                    <button type="button" class="danger-fill" on:click={() => requestForceRemove(line.id)}>Force remove</button>
+                  {:else if line.kind === "worktree" && line.state === "failed" && line.force !== "idle"}
                     <span class="inline-confirm">
                       has uncommitted changes that will be lost.
-                      <button type="button" on:click={() => cancelForceRemove(line)}>Cancel</button>
-                      <button type="button" class="danger-fill" on:click={() => forceRemoveConfirm(line)}>Remove anyway</button>
+                      <button type="button" on:click={() => cancelForceRemove(line.id)} disabled={line.force === "running"}>Cancel</button>
+                      <button type="button" class="danger-fill" on:click={() => forceRemoveConfirm(line.id)} disabled={line.force === "running"}>Remove anyway</button>
                     </span>
                   {/if}
                 </td>
@@ -471,6 +375,8 @@
             {/each}
           </tbody>
         </table>
+      {:else if !report}
+        {#if flow.kind === "auditing"}<p class="empty">Auditing {state.branches.length} branch{state.branches.length === 1 ? "" : "es"} against {base}…</p>{/if}
       {:else if sections.length === 0 || flatBranches.length + worktreeCandidates.length === 0}
         <p class="empty">No branches to clean up — everything is current or the base.</p>
       {:else}
@@ -485,7 +391,7 @@
               <th scope="col" class="col-check"></th>
               <th scope="col">branch</th>
               <th scope="col">flags</th>
-              <th scope="col">vs {base}</th>
+              <th scope="col">vs {reportBase}</th>
               <th scope="col">last commit</th>
             </tr>
           </thead>
@@ -502,13 +408,13 @@
                           type="button"
                           class="section-action"
                           on:click={() => setSectionSelection(section.rows, true)}
-                          disabled={busy}
+                          disabled={locked}
                         >all</button>
                         <button
                           type="button"
                           class="section-action"
                           on:click={() => setSectionSelection(section.rows, false)}
-                          disabled={busy}
+                          disabled={locked}
                         >none</button>
                       {/if}
                     </div>
@@ -521,7 +427,7 @@
                         type="checkbox"
                         aria-label={`Select ${audit.name}`}
                         checked={selected.has(audit.name)}
-                        disabled={busy || audit.current || audit.isBase}
+                        disabled={locked || audit.current || audit.isBase}
                         on:click={(event) => toggleBranch(audit.name, event)}
                       />
                     </td>
@@ -540,7 +446,7 @@
                         {#if audit.worktreePath}<span class="chip" title={audit.worktreePath}>in worktree</span>{/if}
                       </div>
                     </td>
-                    <td class="mono-cell" title={`vs ${base}`}>{aheadBehindText(audit.aheadOfBase, audit.behindBase)}</td>
+                    <td class="mono-cell" title={`vs ${reportBase}`}>{aheadBehindText(audit.aheadOfBase, audit.behindBase)}</td>
                     <td class="dim-cell" title={isoDate(audit.lastCommitUnix)}>{audit.lastCommitRelative}</td>
                   </tr>
                 {/each}
@@ -564,8 +470,8 @@
                   <div class="section-row-inner">
                     <span>WORKTREES</span>
                     <span class="section-count">{worktreeCandidates.length}</span>
-                    <button type="button" class="section-action" on:click={() => setWorktreeSelection(true)} disabled={busy}>all</button>
-                    <button type="button" class="section-action" on:click={() => setWorktreeSelection(false)} disabled={busy}>none</button>
+                    <button type="button" class="section-action" on:click={() => setWorktreeSelection(true)} disabled={locked}>all</button>
+                    <button type="button" class="section-action" on:click={() => setWorktreeSelection(false)} disabled={locked}>none</button>
                   </div>
                 </th>
               </tr>
@@ -576,7 +482,7 @@
                       type="checkbox"
                       aria-label={`Select worktree ${wt.path}`}
                       checked={worktreeSelected.has(wt.path)}
-                      disabled={busy}
+                      disabled={locked}
                       on:click={() => toggleWorktree(wt.path)}
                     />
                   </td>
@@ -600,29 +506,29 @@
       {/if}
     </div>
     <div class="modal-footer">
-      {#if !report}
-        <button type="button" on:click={requestClose}>Close</button>
-      {:else if phase === "confirm"}
-        <button type="button" on:click={cancelConfirm} disabled={busy}>Cancel</button>
-        <p class="confirm-copy" role="alert">{confirmCopy()}</p>
-        <button type="button" class="danger-fill" on:click={runDeletion} disabled={busy}>{primaryLabel()}</button>
-      {:else if phase === "running"}
+      {#if flow.kind === "result"}
+        <span class="footer-tertiary" aria-live="polite">
+          {resultLines.filter((l) => l.state !== "failed").length} done{resultLines.some((l) => l.state === "failed") ? ` · ${resultLines.filter((l) => l.state === "failed").length} failed` : ""}
+        </span>
+        <button type="button" class="stage-file" on:click={requestClose} disabled={!closable}>Done</button>
+      {:else if flow.kind === "confirming"}
+        <button type="button" on:click={cancelConfirm}>Cancel</button>
+        <p class="confirm-copy" role="alert">{confirmCopy(shownPlan, reportBase)}</p>
+        <button type="button" class="danger-fill" on:click={() => runDeletion()}>{primaryLabel(shownPlan)}</button>
+      {:else if flow.kind === "running"}
         <span class="footer-tertiary" aria-live="polite">Working…</span>
         <button type="button" class="danger-fill" disabled>Working…</button>
-      {:else if phase === "result"}
-        <span class="footer-tertiary" aria-live="polite">
-          {results.filter((l) => l.ok).length} done{results.some((l) => !l.ok) ? ` · ${results.filter((l) => !l.ok).length} failed` : ""}
-        </span>
-        <button type="button" class="stage-file" on:click={requestClose}>Done</button>
+      {:else if !report}
+        <button type="button" on:click={requestClose} disabled={!closable}>Close</button>
       {:else}
         <span class="footer-tertiary" aria-live="polite">
           {totalSelected === 0
             ? "Nothing selected"
             : `${totalSelected} selected · ${safeCount} safe · ${forceCount} force${selectedWorktreeRows.length ? ` · ${selectedWorktreeRows.length} worktree${selectedWorktreeRows.length === 1 ? "" : "s"}` : ""}`}
         </span>
-        <button type="button" on:click={requestClose} disabled={busy}>Cancel</button>
-        <button type="button" class="danger-fill" on:click={clickPrimary} disabled={busy || totalSelected === 0}>
-          {primaryLabel()}
+        <button type="button" on:click={requestClose} disabled={!closable}>Cancel</button>
+        <button type="button" class="danger-fill" on:click={clickPrimary} disabled={flow.kind !== "ready" || totalSelected === 0}>
+          {primaryLabel(shownPlan)}
         </button>
       {/if}
     </div>

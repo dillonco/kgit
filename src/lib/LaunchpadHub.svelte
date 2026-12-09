@@ -1,8 +1,9 @@
 <script lang="ts">
   // Launchpad sections: your pull requests across GitHub, and workspaces
   // (groups of repositories you fetch, pull and check on together).
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import { ghMyPrs, openUrl, workspaceRun, workspaceStatus } from "./git";
+  import { idle, latestGuard, latestLoader, type Resource } from "./resource";
   import type { PullRequest, RepoSummary, Workspace } from "./types";
 
   export let workspaces: Workspace[];
@@ -10,46 +11,65 @@
   export let onOpen: (path: string) => void;
   export let onSaveWorkspaces: (next: Workspace[]) => void;
 
-  let mine: PullRequest[] = [];
-  let review: PullRequest[] = [];
-  let prError = "";
-  let prLoading = true;
+  let prs: Resource<{ mine: PullRequest[]; review: PullRequest[] }> = idle;
   let summaries: Record<string, RepoSummary> = {};
-  let working = "";
-  let results = "";
+  let bulk: { kind: "idle" } | { kind: "running"; id: string; op: string } | { kind: "done"; message: string; failed: boolean } = {
+    kind: "idle",
+  };
   let editing: Workspace | null = null;
 
-  onMount(async () => {
-    try {
-      [mine, review] = await ghMyPrs();
-    } catch (err) {
-      prError = String(err);
-    } finally {
-      prLoading = false;
-    }
-    await refreshSummaries();
+  const prLoader = latestLoader(
+    async () => {
+      const [mine, review] = await ghMyPrs();
+      return { mine, review };
+    },
+    (next) => (prs = next),
+  );
+  const summaryGuard = latestGuard();
+
+  $: running = bulk.kind === "running" ? `${bulk.id}:${bulk.op}` : "";
+
+  onMount(() => {
+    // Independent: badges should not wait on GitHub.
+    void prLoader.load(undefined);
+    void refreshSummaries();
+  });
+
+  onDestroy(() => {
+    prLoader.cancel();
+    summaryGuard.invalidate();
   });
 
   async function refreshSummaries() {
     const paths = [...new Set(workspaces.flatMap((workspace) => workspace.paths))];
     if (!paths.length) return;
-    const list = await workspaceStatus(paths).catch(() => []);
-    summaries = Object.fromEntries(list.map((entry) => [entry.path, entry]));
+    const current = summaryGuard.begin();
+    try {
+      const list = await workspaceStatus(paths);
+      if (!current()) return;
+      summaries = Object.fromEntries(list.map((entry) => [entry.path, entry]));
+    } catch {
+      // Keep the badges from the last good refresh rather than blanking them all.
+    }
   }
 
   async function run(workspace: Workspace, kind: "fetch" | "pull") {
-    working = `${workspace.id}:${kind}`;
-    results = "";
+    bulk = { kind: "running", id: workspace.id, op: kind };
+    let message: string;
+    let failedRun: boolean;
     try {
       const outcome = await workspaceRun(workspace.paths, kind);
       const failed = outcome.filter((entry) => !entry.ok);
-      results = failed.length
+      failedRun = failed.length > 0;
+      message = failed.length
         ? `${kind === "fetch" ? "Fetch" : "Pull"} failed in ${failed.length} of ${outcome.length}: ${failed.map((entry) => `${entry.path.split("/").at(-1)} (${entry.message.split("\n")[0]})`).join("; ")}`
         : `${kind === "fetch" ? "Fetched" : "Pulled"} ${outcome.length} repositories`;
-      await refreshSummaries();
-    } finally {
-      working = "";
+    } catch (err) {
+      failedRun = true;
+      message = `${kind === "fetch" ? "Fetch" : "Pull"} failed: ${String(err)}`;
     }
+    bulk = { kind: "done", message, failed: failedRun };
+    await refreshSummaries();
   }
 
   function startNew() {
@@ -79,12 +99,12 @@
 
 <section class="hub-section">
   <h2>Pull Requests</h2>
-  {#if prLoading}
+  {#if prs.status === "idle" || prs.status === "loading"}
     <p class="empty">Loading from GitHub…</p>
-  {:else if prError}
-    <p class="empty" title={prError}>Pull requests need the GitHub CLI signed in (gh auth login).</p>
+  {:else if prs.status === "error"}
+    <p class="empty" title={prs.error}>Pull requests need the GitHub CLI signed in (gh auth login).</p>
   {:else}
-    {#each [{ label: "Waiting for your review", items: review }, { label: "Opened by you", items: mine }] as group}
+    {#each [{ label: "Waiting for your review", items: prs.data.review }, { label: "Opened by you", items: prs.data.mine }] as group}
       <h3>{group.label} ({group.items.length})</h3>
       {#each group.items as pr (pr.url)}
         <button class="hub-pr" on:click={() => openUrl(pr.url)}>
@@ -100,13 +120,13 @@
 
 <section class="hub-section">
   <h2>Workspaces <button class="section-action" on:click={startNew}>+ New</button></h2>
-  {#if results}<p class="hint">{results}</p>{/if}
+  {#if bulk.kind === "done"}<p class="hint" class:form-error={bulk.failed}>{bulk.message}</p>{/if}
   {#each workspaces as workspace (workspace.id)}
     <div class="workspace-card">
       <div class="workspace-head">
         <strong>{workspace.name}</strong>
-        <button on:click={() => run(workspace, "fetch")} disabled={!!working}>{working === `${workspace.id}:fetch` ? "Fetching…" : "Fetch all"}</button>
-        <button on:click={() => run(workspace, "pull")} disabled={!!working}>{working === `${workspace.id}:pull` ? "Pulling…" : "Pull all"}</button>
+        <button on:click={() => run(workspace, "fetch")} disabled={!!running}>{running === `${workspace.id}:fetch` ? "Fetching…" : "Fetch all"}</button>
+        <button on:click={() => run(workspace, "pull")} disabled={!!running}>{running === `${workspace.id}:pull` ? "Pulling…" : "Pull all"}</button>
         <button on:click={() => (editing = { ...workspace, paths: [...workspace.paths] })}>Edit</button>
         <button class="danger" title="Delete workspace" on:click={() => onSaveWorkspaces(workspaces.filter((entry) => entry.id !== workspace.id))}>×</button>
       </div>

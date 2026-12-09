@@ -5,7 +5,7 @@ use super::*;
 use serde_json::Value;
 
 fn gh_in(root: Option<&Path>, args: &[&str], stdin: Option<&str>) -> Result<String, String> {
-    let gh = gh::resolve_gh().ok_or_else(|| "GitHub CLI not found; install with `brew install gh`.".to_string())?;
+    let gh = gh::resolve_gh().ok_or_else(|| gh::GH_NOT_FOUND.to_string())?;
     let mut command = Command::new(&gh);
     command.args(args).env("GH_PROMPT_DISABLED", "1").env("GIT_TERMINAL_PROMPT", "0");
     if let Some(root) = root {
@@ -14,11 +14,8 @@ fn gh_in(root: Option<&Path>, args: &[&str], stdin: Option<&str>) -> Result<Stri
     let result = match stdin {
         Some(input) => {
             command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-            let mut child = command.spawn().map_err(|err| err.to_string())?;
-            if let Some(mut pipe) = child.stdin.take() {
-                pipe.write_all(input.as_bytes()).map_err(|err| err.to_string())?;
-            }
-            result_from_output(child.wait_with_output().map_err(|err| err.to_string())?, false)
+            let child = command.spawn().map_err(|err| err.to_string())?;
+            result_from_output(wait_with_input(child, input.as_bytes()).map_err(|err| err.to_string())?, false)
         }
         None => run_command(&mut command, false),
     };

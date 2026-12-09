@@ -1,3 +1,6 @@
+import type { GitActionKind } from "./actions";
+import { assertNever } from "./exhaustive";
+import { repoOp } from "./repoOp";
 import type { GitAction, GitResult, RepositoryState } from "./types";
 
 // Undo/redo for the actions that have a clean inverse. An
@@ -6,7 +9,8 @@ import type { GitAction, GitResult, RepositoryState } from "./types";
 // checked-out branch has moved since (a terminal, the rebase panel, another
 // tool), it refuses rather than resetting over whatever happened in between.
 
-export type RepoSnapshot = Pick<RepositoryState, "head" | "currentBranch" | "files">;
+export type RepoSnapshot = Pick<RepositoryState, "head" | "currentBranch" | "files"> &
+  Partial<Pick<RepositoryState, "operation" | "merging" | "rebasing" | "cherryPicking" | "reverting">>;
 
 export type UndoEntry = {
   label: string;
@@ -23,7 +27,7 @@ export type UndoItem = {
 };
 
 // Undone with a hard reset to where HEAD was, so only recorded from a clean tree.
-const movesHead: Record<string, string> = {
+const movesHead: Partial<Record<GitActionKind, string>> = {
   merge: "merge",
   pull: "pull",
   pullMerge: "pull",
@@ -32,7 +36,7 @@ const movesHead: Record<string, string> = {
   revert: "revert",
 };
 
-export const undoableKinds = new Set([
+export const undoableKinds: ReadonlySet<GitActionKind> = new Set<GitActionKind>([
   "commit",
   "commitAmend",
   "checkoutBranch",
@@ -44,10 +48,10 @@ export const undoableKinds = new Set([
   "createTag",
   "deleteTag",
   "reset",
-  ...Object.keys(movesHead),
+  ...(Object.keys(movesHead) as GitActionKind[]),
 ]);
 
-const act = (kind: string, fields: Omit<GitAction, "kind"> = {}): GitAction => ({ kind, ...fields });
+const act = (kind: GitActionKind, fields: Omit<GitAction, "kind"> = {}): GitAction => ({ kind, ...fields });
 
 function checkoutOf(snapshot: RepoSnapshot): GitAction {
   return snapshot.currentBranch
@@ -170,6 +174,59 @@ export function undoItem(entry: UndoEntry, state: RepoSnapshot): UndoItem {
 
 export function blockedReason(item: UndoItem, state: RepoSnapshot): "moved" | "dirty" | null {
   if (state.head !== item.head || (state.currentBranch ?? null) !== item.branch) return "moved";
+  if (item.entry.needsCleanTree && state.files.length > 0) return "dirty";
+  return null;
+}
+
+export type UndoHistory = { undo: UndoItem[]; redo: UndoItem[] };
+export const emptyHistory: UndoHistory = { undo: [], redo: [] };
+export const UNDO_LIMIT = 50;
+export type UndoDirection = "undo" | "redo";
+
+export type HistoryEvent =
+  /** A new action succeeded: push on undo (keep the newest UNDO_LIMIT), clear redo. */
+  | { type: "recorded"; item: UndoItem }
+  /** The repository moved since the top entry: every entry beneath is older, clear that stack. */
+  | { type: "moved"; direction: UndoDirection }
+  /** Every step ran: pop `direction`, push `item` (re-anchored at the new state) on the other stack. */
+  | { type: "applied"; direction: UndoDirection; item: UndoItem }
+  /** A step failed after `stepsDone` succeeded: 0 keeps the entry (nothing changed), > 0 drops it. */
+  | { type: "failed"; direction: UndoDirection; stepsDone: number };
+
+const opposite = (direction: UndoDirection): UndoDirection => (direction === "undo" ? "redo" : "undo");
+
+// Stacks grow at the end: the last element is the next one to apply.
+export function historyReduce(history: UndoHistory, event: HistoryEvent): UndoHistory {
+  switch (event.type) {
+    case "recorded":
+      return { undo: [...history.undo, event.item].slice(-UNDO_LIMIT), redo: [] };
+    case "moved":
+      return { ...history, [event.direction]: [] };
+    case "applied": {
+      const other = opposite(event.direction);
+      return {
+        ...history,
+        [event.direction]: history[event.direction].slice(0, -1),
+        [other]: [...history[other], event.item].slice(-UNDO_LIMIT),
+      };
+    }
+    case "failed":
+      // A partial run left the repository between the two states, so the entry no longer applies.
+      if (event.stepsDone === 0) return history;
+      return { ...history, [event.direction]: history[event.direction].slice(0, -1) };
+    default:
+      return assertNever(event, "history event");
+  }
+}
+
+export type ApplyBlock = "moved" | "operation" | "dirty";
+
+/** Why `item` cannot apply to `state` right now, checked in this order:
+ * "moved" (HEAD or branch differs), "operation" (a merge/rebase/cherry-pick/revert/am is
+ * paused — a reset would fail or wreck it), "dirty" (needs a clean tree). */
+export function canApply(item: UndoItem, state: RepoSnapshot): ApplyBlock | null {
+  if (state.head !== item.head || (state.currentBranch ?? null) !== item.branch) return "moved";
+  if (repoOp(state).kind !== "none") return "operation";
   if (item.entry.needsCleanTree && state.files.length > 0) return "dirty";
   return null;
 }

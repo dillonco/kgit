@@ -6,10 +6,23 @@
   // fixup / drop, plus reorder. No edit, no break, no user exec, no
   // autosquash, no --onto with a different upstream. See PLAN.md section 5
   // and REVIEW-UX.md section 6 for the full spec this implements.
-  import { onMount } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
   import { getRebasePlan, runGitAction, runInteractiveRebase } from "./git";
   import { trapFocus } from "./modal";
-  import type { Branch, CommitNode, GitResult, RebasePlan, RebaseStep } from "./types";
+  import {
+    canClose,
+    canStart,
+    errorOf,
+    firstLiveIndex as firstLive,
+    primaryAction as primaryActionFor,
+    rowsIssue,
+    rowsOf,
+    stepsPayload,
+    transition,
+  } from "./rebaseFlow";
+  import type { RebaseEvent, RebaseState } from "./rebaseFlow";
+  import { latestLoader } from "./resource";
+  import type { Branch, GitResult, RebaseAction, RebasePlan } from "./types";
 
   export let currentBranch: string;
   export let branches: Branch[] = [];
@@ -19,119 +32,114 @@
   export let onClose: () => void;
   export let onDone: (result: GitResult, label: string) => Promise<void> | void;
 
-  type RowAction = "pick" | "reword" | "squash" | "fixup" | "drop";
-  type Row = {
-    hash: string;
-    shortHash: string;
-    originalSubject: string;
-    originalBodySummary: string;
-    action: RowAction;
-    message: string;
-  };
-
-  let loading = true;
-  let busy = false;
-  let error = "";
-  let plan: RebasePlan | null = null;
+  let flow: RebaseState = { kind: "loading", base: initialBase ?? "" };
+  // What the select shows: the base last asked for, then the one the backend resolved.
   let base = initialBase ?? "";
-  let rows: Row[] = [];
-  let activeRowIndex = 0;
+  // onDone hands the panel back to App; never twice.
+  let handedOff = false;
+  let dialogEl: HTMLDivElement | null = null;
+  let firstLoadSettled = false;
 
-  let confirmingStart = false;
-  let confirmingUndo = false;
-  let runResult: GitResult | null = null;
-  let resultLabel = "";
+  function dispatch(event: RebaseEvent): boolean {
+    const next = transition(flow, event);
+    if (next === flow) return false;
+    flow = next;
+    return true;
+  }
+
+  // Keyed by base, latest wins: a slow answer for an earlier base cannot land after a later one.
+  const loader = latestLoader(
+    (key: string) => getRebasePlan(key.trim() ? key : null),
+    (next) => {
+      if (next.status === "ready") {
+        if (dispatch({ type: "loadSucceeded", plan: next.data })) base = next.data.base;
+        void focusBaseAfterFirstLoad();
+      } else if (next.status === "error") {
+        dispatch({ type: "loadFailed", error: next.error });
+        void focusBaseAfterFirstLoad();
+      }
+    },
+  );
+
+  // `#rebase-base` is disabled while the first plan loads, so the dialog opens with
+  // focus on itself (see trapFocus). Once the plan is in, hand focus to the base
+  // select — unless the user has already moved it.
+  async function focusBaseAfterFirstLoad() {
+    if (firstLoadSettled) return;
+    firstLoadSettled = true;
+    await tick();
+    if (!dialogEl || document.activeElement !== dialogEl) return;
+    dialogEl.querySelector<HTMLSelectElement>("#rebase-base:not([disabled])")?.focus();
+  }
 
   $: branchNames = branches.map((branch) => branch.name);
   // `base` can be a full commit hash (opened via "Rebase onto this"), not
   // just a branch name -- never show the raw value in copy, only in the
-  // <select>'s bound value and the actual API calls.
-  $: baseLabel = base && !branchNames.includes(base) ? base.slice(0, 8) : base;
+  // <select>'s value and the actual API calls.
+  $: baseLabel = labelFor(base, branchNames);
   $: title = mode === "interactive" ? "Interactive Rebase" : "Rebase";
-  $: firstLiveIndex = rows.findIndex((row) => row.action !== "drop");
-  $: planIssue = (() => {
-    if (firstLiveIndex !== -1 && (rows[firstLiveIndex].action === "squash" || rows[firstLiveIndex].action === "fixup")) {
-      return "first commit can't be squashed";
-    }
-    if (rows.some((row) => row.action === "reword" && !row.message.trim())) {
-      return "reword needs a message";
-    }
-    return "";
-  })();
+  $: rows = rowsOf(flow);
+  $: editable = flow.kind === "editing";
+  $: activeRowIndex = flow.kind === "editing" || flow.kind === "confirming" || flow.kind === "running" ? flow.cursor : 0;
+  $: firstLiveIndex = firstLive(rows);
+  $: planIssue = rowsIssue(rows);
+  $: error = errorOf(flow);
+  $: running = flow.kind === "running" || (flow.kind === "succeeded" && flow.undo === "running");
+  $: busy = running || (flow.kind === "blocked" && flow.stashing);
+  $: closable = canClose(flow);
+  $: listPlan = flow.kind === "editing" || flow.kind === "confirming" || flow.kind === "running" ? flow.plan : flow.kind === "loading" ? flow.previous?.plan ?? null : null;
   $: primaryLabel =
     mode === "interactive"
       ? `Rewrite ${rows.length} Commit${rows.length === 1 ? "" : "s"}`
       : `Rebase onto ${baseLabel || "…"}`;
   $: busyLabel = mode === "interactive" ? "Rewriting…" : "Rebasing…";
-  $: canStart =
-    !busy &&
-    !loading &&
-    Boolean(plan) &&
-    plan?.inProgress === false &&
-    plan?.clean === true &&
-    (plan?.commits.length ?? 0) > 0 &&
-    !planIssue;
+  $: startable = canStart(flow, mode);
 
   onMount(() => {
-    void loadPlan();
+    void loader.load(base);
   });
 
-  function buildRows(commits: CommitNode[]): Row[] {
-    return commits.map((commit) => ({
-      hash: commit.hash,
-      shortHash: commit.shortHash,
-      originalSubject: commit.subject,
-      originalBodySummary: commit.bodySummary,
-      action: "pick",
-      message: commit.bodySummary ? `${commit.subject}\n\n${commit.bodySummary}` : commit.subject,
-    }));
+  onDestroy(() => {
+    loader.cancel();
+  });
+
+  function labelFor(value: string, names: string[]): string {
+    return value && !names.includes(value) ? value.slice(0, 8) : value;
   }
 
-  async function loadPlan() {
-    loading = true;
-    error = "";
-    try {
-      const next = await getRebasePlan(base.trim() ? base : null);
-      plan = next;
-      base = next.base;
-      rows = buildRows(next.commits);
-      activeRowIndex = 0;
-    } catch (err) {
-      error = String(err);
-    } finally {
-      loading = false;
-    }
+  function loadPlan(nextBase: string) {
+    if (!dispatch({ type: "loadStarted", base: nextBase })) return;
+    base = nextBase;
+    void loader.load(nextBase);
+  }
+
+  function retryLoad() {
+    if (flow.kind === "loadFailed") loadPlan(flow.base);
   }
 
   async function stashChanges() {
-    busy = true;
-    error = "";
+    if (flow.kind !== "blocked") return;
+    const planBase = flow.plan.base;
+    if (!dispatch({ type: "stashStarted" })) return;
     try {
       const result = await runGitAction({ kind: "stashCreate", message: "kGit: before rebase" });
       if (!result.ok) {
-        error = result.stderr || result.stdout || "Could not stash changes";
+        dispatch({ type: "stashFailed", error: result.stderr || result.stdout || "Could not stash changes" });
       } else {
-        await loadPlan();
+        loadPlan(planBase);
       }
     } catch (err) {
-      error = String(err);
-    } finally {
-      busy = false;
+      dispatch({ type: "stashFailed", error: String(err) });
     }
   }
 
-  function setAction(index: number, action: RowAction) {
-    if ((action === "squash" || action === "fixup") && index === firstLiveIndex) return;
-    rows = rows.map((row, i) => (i === index ? { ...row, action } : row));
+  function setAction(index: number, action: RebaseAction) {
+    dispatch({ type: "setAction", index, action });
   }
 
   function moveRow(index: number, direction: -1 | 1) {
+    if (!dispatch({ type: "moveRow", index, direction })) return;
     const target = index + direction;
-    if (target < 0 || target >= rows.length) return;
-    const next = rows.slice();
-    [next[index], next[target]] = [next[target], next[index]];
-    rows = next;
-    activeRowIndex = target;
     queueMicrotask(() => focusRow(target));
   }
 
@@ -146,151 +154,157 @@
   }
 
   function onRowFocus(index: number) {
-    activeRowIndex = index;
+    dispatch({ type: "setCursor", index });
   }
 
   function onRowKeydown(event: KeyboardEvent, index: number) {
     if (event.altKey || event.metaKey || event.ctrlKey) return;
     if (event.key === "ArrowUp" && index > 0) {
       event.preventDefault();
-      activeRowIndex = index - 1;
-      focusRow(activeRowIndex);
+      focusRow(index - 1);
     } else if (event.key === "ArrowDown" && index < rows.length - 1) {
       event.preventDefault();
-      activeRowIndex = index + 1;
-      focusRow(activeRowIndex);
+      focusRow(index + 1);
     } else if (event.key === "Enter") {
       event.preventDefault();
       focusRowSelect(index);
     }
   }
 
-  function stepsPayload(): RebaseStep[] {
-    return rows.map((row) => ({
-      action: row.action,
-      hash: row.hash,
-      message:
-        row.action === "reword" || (row.action === "squash" && row.message.trim())
-          ? row.message
-          : null,
-    }));
-  }
-
   function requestStart() {
-    if (!canStart || busy) return;
-    if (mode === "interactive" || confirmRisky) {
-      confirmingStart = true;
-    } else {
-      void start();
-    }
+    if (!dispatch({ type: "startRequested", mode, needsConfirm: mode === "interactive" || confirmRisky })) return;
+    if (flow.kind === "running") void run();
   }
 
-  async function start() {
-    if (!plan) return;
-    busy = true;
-    error = "";
+  function start() {
+    if (dispatch({ type: "startConfirmed", mode })) void run();
+  }
+
+  /** Runs the frozen plan of the `running` state; the reducer guarantees there is only one. */
+  async function run() {
+    if (flow.kind !== "running") return;
+    const { plan, rows: steps } = flow;
     const label = primaryLabel;
     try {
       const result =
         mode === "interactive"
-          ? await runInteractiveRebase(base, stepsPayload())
-          : await runGitAction({ kind: "rebase", target: base });
+          ? await runInteractiveRebase(plan.base, stepsPayload(steps))
+          : await runGitAction({ kind: "rebase", target: plan.base });
 
       if (result.ok) {
-        runResult = result;
-        resultLabel = `Rebased ${plan.commits.length} commit${plan.commits.length === 1 ? "" : "s"} onto ${baseLabel}`;
+        dispatch({
+          type: "runSucceeded",
+          result,
+          label: `Rebased ${plan.commits.length} commit${plan.commits.length === 1 ? "" : "s"} onto ${labelFor(plan.base, branchNames)}`,
+        });
       } else {
         // A real conflict leaves `state.rebasing` true; the existing
         // merge/rebase banner + continue/abort own that path, and this
         // panel must not linger over a conflicted tree. Anything else
         // (a hard failure that didn't actually start a rebase) stays
-        // in-panel as an inline error so the user can fix and retry.
-        const check = await getRebasePlan(base).catch(() => null);
+        // in-panel as an inline error, on the freshly read plan, so the
+        // user can fix and retry.
+        const check: RebasePlan | null = await getRebasePlan(plan.base).catch(() => null);
         if (check?.inProgress) {
-          await onDone(result, label);
+          await handOff(result, label);
           return;
         }
-        error = result.stderr || result.stdout || `${label} failed`;
+        dispatch({ type: "runFailed", error: result.stderr || result.stdout || `${label} failed`, plan: check });
       }
     } catch (err) {
-      error = String(err);
-    } finally {
-      busy = false;
-      confirmingStart = false;
+      dispatch({ type: "runFailed", error: String(err), plan: null });
     }
+  }
+
+  async function handOff(result: GitResult, label: string) {
+    if (handedOff) return;
+    handedOff = true;
+    await onDone(result, label);
   }
 
   async function undo() {
-    if (!runResult) return;
-    busy = true;
+    if (!dispatch({ type: "undoStarted" })) return;
     try {
       const result = await runGitAction({ kind: "reset", target: "ORIG_HEAD", mode: "hard" });
-      await onDone(result, `Restored ${currentBranch}`);
+      if (result.ok) {
+        await handOff(result, `Restored ${currentBranch}`);
+      } else {
+        dispatch({ type: "undoFailed", error: result.stderr || result.stdout || "Undo failed" });
+      }
     } catch (err) {
-      error = String(err);
-    } finally {
-      busy = false;
-      confirmingUndo = false;
+      dispatch({ type: "undoFailed", error: String(err) });
     }
   }
 
-  async function done() {
-    if (!runResult) return;
-    await onDone(runResult, resultLabel);
+  function done() {
+    if (flow.kind !== "succeeded" || flow.undo === "running") return;
+    void handOff(flow.result, flow.label);
+  }
+
+  /** ×, Escape and the backdrop. After a successful rebase this refreshes the main window via onDone. */
+  function requestClose() {
+    if (!canClose(flow)) return;
+    if (flow.kind === "succeeded") done();
+    else onClose();
   }
 
   function primaryAction() {
-    if (runResult) {
-      void done();
-    } else if (confirmingStart) {
-      void start();
-    } else if (confirmingUndo) {
-      void undo();
-    } else {
-      requestStart();
+    const action = primaryActionFor(flow);
+    switch (action) {
+      case "requestStart":
+        requestStart();
+        return;
+      case "start":
+        start();
+        return;
+      case "undo":
+        void undo();
+        return;
+      case "done":
+        done();
+        return;
+      case null:
+        return;
     }
   }
 
   function onKey(event: KeyboardEvent) {
     if (event.defaultPrevented) return;
     if (event.key === "Escape") {
-      if (busy) {
-        event.preventDefault();
+      event.preventDefault();
+      if (!canClose(flow)) return;
+      if (flow.kind === "confirming") {
+        dispatch({ type: "confirmCancelled" });
         return;
       }
-      if (confirmingStart) {
-        confirmingStart = false;
-        event.preventDefault();
-        return;
-      }
-      if (confirmingUndo) {
-        confirmingUndo = false;
-        event.preventDefault();
+      if (flow.kind === "succeeded" && flow.undo === "confirming") {
+        dispatch({ type: "undoCancelled" });
         return;
       }
       const active = document.activeElement;
       if (active instanceof HTMLTextAreaElement) {
         active.blur();
-        event.preventDefault();
         return;
       }
-      event.preventDefault();
-      onClose();
+      requestClose();
       return;
     }
 
     if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
       event.preventDefault();
+      // A held ⌘↩ would otherwise fire start() twice.
+      if (event.repeat) return;
       primaryAction();
       return;
     }
     if (event.key === "Enter" && event.target instanceof HTMLInputElement) {
       event.preventDefault();
+      if (event.repeat) return;
       primaryAction();
       return;
     }
 
-    if (mode === "interactive" && rows.length && !runResult) {
+    if (mode === "interactive" && flow.kind === "editing" && rows.length) {
       const active = document.activeElement;
       const typing =
         active instanceof HTMLTextAreaElement || active instanceof HTMLInputElement || active instanceof HTMLSelectElement;
@@ -305,7 +319,7 @@
           moveRow(activeRowIndex, 1);
           return;
         }
-        const letterActions: Record<string, RowAction> = { p: "pick", r: "reword", s: "squash", f: "fixup", d: "drop" };
+        const letterActions: Record<string, RebaseAction> = { p: "pick", r: "reword", s: "squash", f: "fixup", d: "drop" };
         const letter = letterActions[event.key.toLowerCase()];
         if (letter && !event.metaKey && !event.ctrlKey) {
           event.preventDefault();
@@ -321,13 +335,14 @@
 <div
   class="modal-backdrop"
   role="presentation"
-  on:click={(event) => event.target === event.currentTarget && !busy && onClose()}
+  on:click={(event) => event.target === event.currentTarget && requestClose()}
 >
   <div
     class="modal panel size-l"
     role="dialog"
     aria-modal="true"
     aria-labelledby="rebase-title"
+    bind:this={dialogEl}
     use:trapFocus={{ initial: "#rebase-base" }}
   >
     <div class="panel-title">
@@ -338,17 +353,27 @@
           title="Runs git rebase -i with a generated todo; pick/reword/squash/fixup/drop and reorder only."
         >experimental</span>
       {/if}
-      <button type="button" title="Close" aria-label="Close" on:click={onClose} disabled={busy}>×</button>
+      <button type="button" title="Close" aria-label="Close" on:click={requestClose} disabled={!closable}>×</button>
     </div>
     {#if busy}<div class="busy-bar" aria-hidden="true"></div>{/if}
 
     <div class="modal-body">
-      {#if error}<p class="panel-error" role="alert">{error}</p>{/if}
+      {#if error}
+        <p class="panel-error" role="alert">
+          {error}
+          {#if flow.kind === "loadFailed"}<button type="button" on:click={retryLoad}>Try again</button>{/if}
+        </p>
+      {/if}
 
-      {#if !runResult}
+      {#if flow.kind !== "succeeded"}
         <div class="field">
           <label for="rebase-base">rebase onto</label>
-          <select id="rebase-base" bind:value={base} on:change={loadPlan} disabled={busy || loading}>
+          <select
+            id="rebase-base"
+            value={base}
+            on:change={(event) => loadPlan(event.currentTarget.value)}
+            disabled={!(flow.kind === "editing" || flow.kind === "loadFailed" || (flow.kind === "blocked" && !flow.stashing))}
+          >
             {#each branchNames as name}
               <option value={name}>{name}</option>
             {/each}
@@ -359,24 +384,24 @@
         </div>
 
         <div aria-live="polite">
-          {#if loading}
+          {#if flow.kind === "loading"}
             <p class="empty">Loading commits since {baseLabel || "…"}…</p>
-          {:else if plan?.inProgress}
+          {:else if flow.kind === "blocked" && flow.reason === "inProgress"}
             <div class="preflight-banner" role="status">
               A rebase or merge is already in progress — finish or abort it first.
             </div>
-          {:else if plan && !plan.clean}
+          {:else if flow.kind === "blocked" && flow.reason === "dirty"}
             <div class="preflight-banner" role="status">
               Commit or stash your changes before rebasing.
-              <button type="button" on:click={stashChanges} disabled={busy}>Stash Changes</button>
+              <button type="button" on:click={stashChanges} disabled={flow.stashing}>Stash Changes</button>
             </div>
-          {:else if plan && plan.commits.length === 0}
+          {:else if flow.kind === "blocked" && flow.reason === "empty"}
             <p class="empty">{currentBranch} has no commits that aren't already on {baseLabel}.</p>
           {/if}
         </div>
 
-        {#if plan && plan.commits.length > 0 && !plan.inProgress && plan.clean}
-          <p class="rebase-hint">Oldest first — applied top to bottom onto {baseLabel}</p>
+        {#if listPlan && rows.length > 0}
+          <p class="rebase-hint">Oldest first — applied top to bottom onto {labelFor(listPlan.base, branchNames)}</p>
           <div class="rebase-list" role="list">
             {#each rows as row, index (row.hash)}
               <!-- svelte-ignore a11y_no_noninteractive_tabindex -- roving tabindex over a role="list"/"listitem" composite (REVIEW-UX.md 6/2.11) is a standard ARIA pattern the linter doesn't recognize. -->
@@ -387,7 +412,7 @@
                 class:is-fold={row.action === "squash" || row.action === "fixup"}
                 role="listitem"
                 tabindex={index === activeRowIndex ? 0 : -1}
-                aria-label={`Commit ${index + 1} of ${rows.length}: ${row.action}, ${row.originalSubject}`}
+                aria-label={`Commit ${index + 1} of ${rows.length}: ${row.action}, ${row.subject}`}
                 on:focus={() => onRowFocus(index)}
                 on:keydown={(event) => onRowKeydown(event, index)}
               >
@@ -396,7 +421,8 @@
                   <select
                     aria-label={`Action for ${row.shortHash}`}
                     value={row.action}
-                    on:change={(event) => setAction(index, (event.currentTarget as HTMLSelectElement).value as RowAction)}
+                    disabled={!editable}
+                    on:change={(event) => setAction(index, (event.currentTarget as HTMLSelectElement).value as RebaseAction)}
                   >
                     <option value="pick">pick</option>
                     <option value="reword">reword</option>
@@ -406,14 +432,14 @@
                   </select>
                 {/if}
                 <span class="rebase-hash">{row.shortHash}</span>
-                <span class="rebase-subject" title={row.originalSubject}>{row.originalSubject}</span>
+                <span class="rebase-subject" title={row.subject}>{row.subject}</span>
                 {#if mode === "interactive"}
                   <button
                     type="button"
                     class="row-move"
                     aria-label="Move up"
                     title="Move up (⌥↑)"
-                    disabled={index === 0}
+                    disabled={!editable || index === 0}
                     on:click={() => moveRow(index, -1)}
                   >↑</button>
                   <button
@@ -421,7 +447,7 @@
                     class="row-move"
                     aria-label="Move down"
                     title="Move down (⌥↓)"
-                    disabled={index === rows.length - 1}
+                    disabled={!editable || index === rows.length - 1}
                     on:click={() => moveRow(index, 1)}
                   >↓</button>
                 {/if}
@@ -431,7 +457,9 @@
                   class="rebase-message"
                   aria-label={`Message for ${row.shortHash}`}
                   placeholder={row.action === "squash" ? "Combined message (optional)" : undefined}
-                  bind:value={row.message}
+                  value={row.message}
+                  disabled={!editable}
+                  on:input={(event) => dispatch({ type: "setMessage", index, message: event.currentTarget.value })}
                 ></textarea>
               {/if}
             {/each}
@@ -442,10 +470,10 @@
         {/if}
       {:else}
         <div class="rebase-result">
-          <p>{resultLabel}.</p>
-          {#if plan?.upstream}
+          <p>{flow.label}.</p>
+          {#if flow.plan.upstream}
             <p class="hint">
-              {plan.currentBranch} now diverges from {plan.upstream} — use Force Push (with lease) to update it.
+              {flow.plan.currentBranch} now diverges from {flow.plan.upstream} — use Force Push (with lease) to update it.
             </p>
           {/if}
         </div>
@@ -453,41 +481,40 @@
     </div>
 
     <div class="modal-footer">
-      {#if runResult}
-        {#if confirmingUndo}
+      {#if flow.kind === "succeeded"}
+        {#if flow.undo !== "idle"}
           <span class="footer-tertiary">Restore {currentBranch} to where it was before this rebase?</span>
-          <button type="button" on:click={() => (confirmingUndo = false)} disabled={busy}>Cancel</button>
-          <button type="button" class="danger-fill" on:click={undo} disabled={busy}>{busy ? "Restoring…" : "Undo"}</button>
+          <button type="button" on:click={() => dispatch({ type: "undoCancelled" })} disabled={running}>Cancel</button>
+          <button type="button" class="danger-fill" on:click={undo} disabled={running}>{running ? "Restoring…" : "Undo"}</button>
         {:else}
           <button
             type="button"
             class="footer-tertiary"
-            on:click={() => (confirmingUndo = true)}
-            disabled={busy}
+            on:click={() => dispatch({ type: "undoRequested" })}
           >Undo</button>
-          <button type="button" class="stage-file" on:click={done} disabled={busy}>Done</button>
+          <button type="button" class="stage-file" on:click={done}>Done</button>
         {/if}
-      {:else if confirmingStart}
+      {:else if flow.kind === "confirming" || (flow.kind === "running" && flow.confirmed)}
         <span class="footer-tertiary">
           {mode === "interactive"
             ? `Rewrite ${rows.length} commits on ${currentBranch}? History changes; the previous state stays available as ORIG_HEAD until your next rebase, merge or reset.`
             : `Rebase ${currentBranch} onto ${baseLabel}? Commits are replayed on top of ${baseLabel}.`}
         </span>
-        <button type="button" on:click={() => (confirmingStart = false)} disabled={busy}>Cancel</button>
+        <button type="button" on:click={() => dispatch({ type: "confirmCancelled" })} disabled={running}>Cancel</button>
         <button
           type="button"
           class={mode === "interactive" ? "danger-fill" : "stage-file"}
           on:click={start}
-          disabled={busy}
-        >{busy ? busyLabel : primaryLabel}</button>
+          disabled={running || !startable}
+        >{running ? busyLabel : primaryLabel}</button>
       {:else}
-        <button type="button" on:click={onClose} disabled={busy}>Cancel</button>
+        <button type="button" on:click={requestClose} disabled={!closable}>Cancel</button>
         <button
           type="button"
           class={mode === "interactive" ? "danger-fill" : "stage-file"}
           on:click={requestStart}
-          disabled={!canStart}
-        >{busy ? busyLabel : primaryLabel}</button>
+          disabled={!startable || flow.kind !== "editing"}
+        >{running ? busyLabel : primaryLabel}</button>
       {/if}
     </div>
   </div>

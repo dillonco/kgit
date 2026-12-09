@@ -183,3 +183,106 @@ describe("demo backend: amend support", () => {
     expect(head.body).toContain("Show metadata");
   });
 });
+
+describe("demo backend: paused operations", () => {
+  it("reports the operation alongside the booleans", async () => {
+    const demoInvoke = await loadDemo();
+    expect((await state(demoInvoke)).operation).toBeNull();
+    expect((await act(demoInvoke, { kind: "merge", target: "main" })).ok).toBe(false);
+    const merging = await state(demoInvoke);
+    expect(merging.operation).toBe("merge");
+    expect(merging.merging).toBe(true);
+    expect(merging.rebasing).toBe(false);
+    const status = await demoInvoke<RepositoryState>("get_worktree_status", {});
+    expect(status.operation).toBe("merge");
+    expect(status.merging).toBe(true);
+  });
+
+  it("mark-resolved keeps the merge in progress until continue", async () => {
+    const demoInvoke = await loadDemo();
+    await act(demoInvoke, { kind: "merge", target: "main" });
+    expect((await act(demoInvoke, { kind: "markResolved", path: "src/lib/git.ts" })).ok).toBe(true);
+    const resolved = await state(demoInvoke);
+    expect(resolved.files.some((f) => f.group === "conflicted")).toBe(false);
+    expect(resolved.operation).toBe("merge");
+    expect((await act(demoInvoke, { kind: "mergeContinue" })).ok).toBe(true);
+    expect((await state(demoInvoke)).operation).toBeNull();
+  });
+
+  it("continue is refused while conflicts remain", async () => {
+    const demoInvoke = await loadDemo();
+    await act(demoInvoke, { kind: "merge", target: "main" });
+    const result = await act(demoInvoke, { kind: "mergeContinue" });
+    expect(result.ok).toBe(false);
+    expect(result.stderr).toContain("unresolved conflicts");
+    expect((await state(demoInvoke)).operation).toBe("merge");
+  });
+
+  it("abort clears the operation and the conflicts", async () => {
+    const demoInvoke = await loadDemo();
+    await act(demoInvoke, { kind: "merge", target: "main" });
+    expect((await act(demoInvoke, { kind: "rebaseAbort" })).stderr).toBe("no rebase in progress");
+    expect((await act(demoInvoke, { kind: "mergeAbort" })).ok).toBe(true);
+    const after = await state(demoInvoke);
+    expect(after.operation).toBeNull();
+    expect(after.merging).toBe(false);
+    expect(after.files.some((f) => f.group === "conflicted")).toBe(false);
+  });
+
+  it("a second merge is refused while one is in progress", async () => {
+    const demoInvoke = await loadDemo();
+    await act(demoInvoke, { kind: "merge", target: "main" });
+    const second = await act(demoInvoke, { kind: "merge", target: "main" });
+    expect(second.ok).toBe(false);
+    expect(second.stderr).toContain("already in progress");
+    const files = (await state(demoInvoke)).files.filter((f) => f.group === "conflicted");
+    expect(files).toHaveLength(1);
+  });
+
+  it("an unknown action kind is rejected", async () => {
+    const demoInvoke = await loadDemo();
+    const result = await demoInvoke<GitResult>("run_git_action", { action: { kind: "definitelyNotAKind" } });
+    expect(result.ok).toBe(false);
+    expect(result.stderr).toContain("unknown git action");
+  });
+});
+
+describe("demo backend: clone slot", () => {
+  async function loadClone() {
+    vi.resetModules();
+    return import("./demo");
+  }
+
+  it("a second clone is refused while one runs", async () => {
+    vi.useFakeTimers();
+    try {
+      const { demoClone, demoInvoke } = await loadClone();
+      const first = demoClone({ url: "o/r", path: "/dev/first" }).catch((err: Error) => err.message);
+      const second = demoClone({ url: "o/r", path: "/dev/second" }).catch((err: Error) => err.message);
+      expect(await second).toBe("A clone is already running.");
+      expect(await demoInvoke<boolean>("cancel_clone", {})).toBe(true);
+      expect(await first).toBe("Clone cancelled.");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("finishing one clone does not break cancelling the next", async () => {
+    vi.useFakeTimers();
+    try {
+      const { demoClone, demoInvoke } = await loadClone();
+      const first = demoClone({ url: "o/r", path: "/dev/first" });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect((await first).root).toBe("/dev/first");
+      expect(await demoInvoke<boolean>("cancel_clone", {})).toBe(false);
+
+      const next = demoClone({ url: "o/r", path: "/dev/next" }).catch((err: Error) => err.message);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(await demoInvoke<boolean>("cancel_clone", {})).toBe(true);
+      expect(await next).toBe("Clone cancelled.");
+      expect(await demoInvoke<boolean>("cancel_clone", {})).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

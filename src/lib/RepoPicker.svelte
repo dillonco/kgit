@@ -10,6 +10,11 @@
     highlightParts,
     languageColor,
     ownerAvatarUrl,
+    effectiveOwner,
+    pickerReduce,
+    visibleRepos,
+    type Picker,
+    type PickerEvent,
   } from "./cloneUtils";
   import type { GhRepo } from "./types";
 
@@ -26,22 +31,34 @@
   export let onRefresh: () => void;
   export let onPasteRef: (ref: string) => void;
 
-  let open = false;
-  let query = "";
-  let ownerFilter = "";
-  let activeIndex = 0;
+  let picker: Picker = { open: false };
+  // The owner filter outlives the popover: reopening shows the same owner.
+  let lastOwner = "";
   let trigger: HTMLButtonElement;
   let popover: HTMLDivElement;
   let search: HTMLInputElement;
   let popoverStyle = "";
   let failedAvatars = new Set<string>();
 
+  // `$:` statements below that call `send` change `picker` inside a function, which the
+  // compiler cannot see when it orders them; a statement that already ran this flush is
+  // not re-run. So nothing that `send` changes is kept in a derived variable that could
+  // go stale: the open state and the cursor are read from `picker` where they are used
+  // (`picker.open`, `activeIndex()`), and the owner filter is derived in one statement
+  // from the stored owner and the current owner list.
+  $: query = picker.open ? picker.query : "";
   $: owners = groupByOwner(repos, self).map((group) => ({ owner: group.owner, count: group.repos.length }));
-  $: if (ownerFilter && !owners.some((entry) => entry.owner === ownerFilter)) ownerFilter = "";
+  // An owner that a refresh dropped falls back to "All owners" in the same flush.
+  $: ownerFilter = effectiveOwner(picker.open ? picker.owner : lastOwner, owners);
+  // ...and the stored owner converges to it.
+  $: if ((picker.open ? picker.owner : lastOwner) !== ownerFilter) send({ type: "ownerChanged", owner: ownerFilter });
   $: matches = filterRepos(ownerFilter ? repos.filter((repo) => repo.owner === ownerFilter) : repos, query);
   $: groups = groupByOwner(matches, self);
   $: flat = groups.flatMap((group) => group.repos);
-  $: if (activeIndex > flat.length - 1) activeIndex = Math.max(0, flat.length - 1);
+  // A refresh or filter change keeps the cursor on its repository when it is still listed.
+  $: send({ type: "listChanged" }, flat);
+  // A clone started from the dialog disables the picker; nothing may be picked mid-clone.
+  $: if (disabled && picker.open) close(false);
   $: pastedRef = githubRepoRef(query);
   $: pastedMissing =
     Boolean(pastedRef) && !repos.some((repo) => repo.nameWithOwner.toLowerCase() === pastedRef?.toLowerCase());
@@ -63,12 +80,32 @@
     ].join("; ");
   }
 
+  // `rows` = the rows visible once the event applies, when the caller already has them.
+  function send(event: PickerEvent, rows?: GhRepo[]) {
+    if (event.type === "ownerChanged") lastOwner = event.owner;
+    const nextQuery =
+      event.type === "opened" || event.type === "queryChanged" ? event.query : picker.open ? picker.query : "";
+    const nextOwner =
+      event.type === "opened" || event.type === "ownerChanged"
+        ? event.owner
+        : effectiveOwner(picker.open ? picker.owner : lastOwner, owners);
+    const visible = rows ?? visibleRepos(repos, self, nextOwner, nextQuery);
+    const next = pickerReduce(
+      picker,
+      event,
+      visible.map((repo) => repo.nameWithOwner),
+    );
+    if (next !== picker) picker = next;
+  }
+
   export async function openPicker(initialQuery = "") {
     if (disabled) return;
-    query = initialQuery;
-    const index = selected ? flatIndexOf(selected) : -1;
-    activeIndex = Math.max(0, index);
-    open = true;
+    send({
+      type: "opened",
+      query: initialQuery,
+      owner: effectiveOwner(lastOwner, owners),
+      selectedKey: selected?.nameWithOwner ?? null,
+    });
     place();
     await tick();
     search?.focus();
@@ -76,26 +113,31 @@
     scrollActiveIntoView();
   }
 
-  function flatIndexOf(repo: GhRepo) {
-    return groupByOwner(ownerFilter ? repos.filter((entry) => entry.owner === ownerFilter) : repos, self)
-      .flatMap((group) => group.repos)
-      .findIndex((entry) => entry.nameWithOwner === repo.nameWithOwner);
-  }
-
   function close(refocus = true) {
-    open = false;
+    send({ type: "closed" });
     if (refocus) trigger?.focus();
   }
 
   function choose(repo: GhRepo) {
+    if (disabled) return;
     onSelect(repo);
-    query = "";
     close();
+  }
+
+  // The cursor's row in `rows`, or -1. Computed on demand from `picker.activeKey`.
+  function activeIndexIn(current: Picker, rows: GhRepo[]): number {
+    if (!current.open || !current.activeKey) return -1;
+    const key = current.activeKey;
+    return rows.findIndex((repo) => repo.nameWithOwner === key);
+  }
+
+  function activeIndex(): number {
+    return activeIndexIn(picker, flat);
   }
 
   function scrollActiveIntoView() {
     requestAnimationFrame(() =>
-      popover?.querySelector(`[data-index="${activeIndex}"]`)?.scrollIntoView({ block: "nearest" }),
+      popover?.querySelector(`[data-index="${activeIndex()}"]`)?.scrollIntoView({ block: "nearest" }),
     );
   }
 
@@ -111,7 +153,7 @@
   }
 
   function move(delta: number) {
-    activeIndex = Math.max(0, Math.min(flat.length - 1, activeIndex + delta));
+    send({ type: "moved", delta }, flat);
     scrollActiveIntoView();
   }
 
@@ -134,12 +176,20 @@
         move(-8);
         break;
       case "Enter":
-        if (event.metaKey || event.ctrlKey) break;
+        if (event.metaKey || event.ctrlKey) {
+          // The dialog's ⌘↩ would start a clone behind the open popover.
+          event.preventDefault();
+          event.stopPropagation();
+          break;
+        }
         event.preventDefault();
-        if (flat[activeIndex]) choose(flat[activeIndex]);
-        else if (pastedRef && pastedMissing) {
-          onPasteRef(pastedRef);
-          close(false);
+        {
+          const row = flat[activeIndex()];
+          if (row) choose(row);
+          else if (pastedRef && pastedMissing) {
+            onPasteRef(pastedRef);
+            close(false);
+          }
         }
         break;
       case "Escape":
@@ -156,7 +206,7 @@
   }
 
   function onWindowPointerDown(event: PointerEvent) {
-    if (!open) return;
+    if (!picker.open) return;
     const target = event.target as Node;
     if (popover?.contains(target) || trigger?.contains(target)) return;
     close(false);
@@ -200,7 +250,7 @@
   }
 </script>
 
-<svelte:window on:pointerdown={onWindowPointerDown} on:resize={() => open && place()} />
+<svelte:window on:pointerdown={onWindowPointerDown} on:resize={() => picker.open && place()} />
 
 <!-- Owner avatar with an initial as the fallback when avatars are off or fail. -->
 {#snippet avatar(login: string, isOrg: boolean, size: number)}
@@ -238,13 +288,13 @@
   id="repo-picker"
   type="button"
   class="picker-trigger"
-  class:open
+  class:open={picker.open}
   class:filled={Boolean(selected)}
   aria-haspopup="listbox"
-  aria-expanded={open}
+  aria-expanded={picker.open}
   aria-controls="repo-picker-list"
   {disabled}
-  on:click={() => (open ? close() : openPicker())}
+  on:click={() => (picker.open ? close() : openPicker())}
   on:keydown={onTriggerKeydown}
 >
   {#if selected}
@@ -265,7 +315,7 @@
   <span class="caret" aria-hidden="true"></span>
 </button>
 
-{#if open}
+{#if picker.open}
   <div class="picker-popover" bind:this={popover} style={popoverStyle}>
     <div class="picker-search">
       <div class="search-field">
@@ -279,19 +329,19 @@
           placeholder="Search or paste a URL"
           aria-label="Search repositories"
           aria-controls="repo-picker-list"
-          aria-activedescendant={flat[activeIndex] ? `repo-option-${activeIndex}` : undefined}
+          aria-activedescendant={activeIndexIn(picker, flat) >= 0 ? `repo-option-${activeIndexIn(picker, flat)}` : undefined}
           autocomplete="off"
           spellcheck="false"
-          bind:value={query}
-          on:input={() => (activeIndex = 0)}
+          value={query}
+          on:input={(event) => send({ type: "queryChanged", query: event.currentTarget.value })}
           on:keydown={onSearchKeydown}
         />
       </div>
       <select
         aria-label="Owner"
-        bind:value={ownerFilter}
-        on:change={() => {
-          activeIndex = 0;
+        value={ownerFilter}
+        on:change={(event) => {
+          send({ type: "ownerChanged", owner: event.currentTarget.value });
           search?.focus();
         }}
       >
@@ -353,13 +403,11 @@
               tabindex="-1"
               aria-selected={isCurrent}
               class="picker-row"
-              class:active={index === activeIndex}
+              class:active={picker.open && picker.activeKey === repo.nameWithOwner}
               class:current={isCurrent}
               class:archived={repo.isArchived}
               title={`${repo.nameWithOwner} · ${kindLabel(repo)}`}
-              on:pointermove={() => {
-                if (activeIndex !== index) activeIndex = index;
-              }}
+              on:pointermove={() => send({ type: "hovered", key: repo.nameWithOwner }, flat)}
               on:click={() => choose(repo)}
               on:keydown={() => {}}
             >

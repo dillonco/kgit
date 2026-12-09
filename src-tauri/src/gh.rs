@@ -38,50 +38,90 @@ pub struct GhRepo {
 
 const GH_HOST: &str = "github.com";
 
+/// Shown wherever a feature needs `gh` and it is not installed.
+pub(crate) const GH_NOT_FOUND: &str = "GitHub CLI not found; install with `brew install gh`.";
+
+/// The git protocol `gh` is configured to use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Protocol {
+    Https,
+    Ssh,
+}
+
+impl Protocol {
+    /// `ssh` is ssh; anything else (including nothing) is https.
+    fn from_setting(value: Option<&str>) -> Self {
+        match value {
+            Some("ssh") => Protocol::Ssh,
+            _ => Protocol::Https,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Protocol::Https => "https",
+            Protocol::Ssh => "ssh",
+        }
+    }
+}
+
+/// What `gh` says about the signed-in user, before it is flattened into the
+/// wire-shaped `GhStatus`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GhAuth {
+    NotInstalled,
+    /// `detail` is gh's own explanation, possibly empty.
+    SignedOut { detail: String },
+    SignedIn { login: Option<String>, protocol: Protocol },
+}
+
+impl From<GhAuth> for GhStatus {
+    fn from(auth: GhAuth) -> Self {
+        let (installed, authenticated, login, protocol, message) = match auth {
+            GhAuth::NotInstalled => (false, false, None, Protocol::Https, Some(GH_NOT_FOUND.to_string())),
+            GhAuth::SignedOut { detail } => {
+                let message = if detail.is_empty() {
+                    "Run `gh auth login` in a terminal.".to_string()
+                } else {
+                    format!("{detail}\nRun `gh auth login` in a terminal.")
+                };
+                (true, false, None, Protocol::Https, Some(message))
+            }
+            GhAuth::SignedIn { login, protocol } => (true, true, login, protocol, None),
+        };
+        GhStatus {
+            installed,
+            authenticated,
+            login,
+            host: GH_HOST.to_string(),
+            protocol: protocol.as_str().to_string(),
+            message,
+        }
+    }
+}
+
 #[tauri::command(async)]
 pub fn gh_status() -> Result<GhStatus, String> {
+    Ok(gh_auth().into())
+}
+
+fn gh_auth() -> GhAuth {
     let Some(gh_path) = resolve_gh() else {
-        return Ok(GhStatus {
-            installed: false,
-            authenticated: false,
-            login: None,
-            host: GH_HOST.to_string(),
-            protocol: "https".to_string(),
-            message: Some("GitHub CLI not found; install with `brew install gh`.".to_string()),
-        });
+        return GhAuth::NotInstalled;
     };
 
     let mut command = Command::new(&gh_path);
     command.args(["auth", "status", "--hostname", GH_HOST]);
     let result = run_command(&mut command, false);
     let combined = format!("{}\n{}", result.stdout, result.stderr);
-    let (login, protocol) = parse_auth_status(&combined);
 
     if result.ok {
-        Ok(GhStatus {
-            installed: true,
-            authenticated: true,
-            login,
-            host: GH_HOST.to_string(),
-            protocol: protocol.unwrap_or_else(|| "https".to_string()),
-            message: None,
-        })
+        let (login, protocol) = parse_auth_status(&combined);
+        GhAuth::SignedIn { login, protocol: Protocol::from_setting(protocol.as_deref()) }
     } else {
         let detail = result.stderr.trim();
         let detail = if detail.is_empty() { result.stdout.trim() } else { detail };
-        let message = if detail.is_empty() {
-            "Run `gh auth login` in a terminal.".to_string()
-        } else {
-            format!("{detail}\nRun `gh auth login` in a terminal.")
-        };
-        Ok(GhStatus {
-            installed: true,
-            authenticated: false,
-            login: None,
-            host: GH_HOST.to_string(),
-            protocol: "https".to_string(),
-            message: Some(message),
-        })
+        GhAuth::SignedOut { detail: detail.to_string() }
     }
 }
 
@@ -90,8 +130,7 @@ pub fn gh_status() -> Result<GhStatus, String> {
 /// first. One paginated REST call (`gh repo list` only covers one owner).
 #[tauri::command(async)]
 pub fn gh_repo_list() -> Result<Vec<GhRepo>, String> {
-    let gh_path = resolve_gh()
-        .ok_or_else(|| "GitHub CLI not found; install with `brew install gh`.".to_string())?;
+    let gh_path = resolve_gh().ok_or_else(|| GH_NOT_FOUND.to_string())?;
     let mut command = Command::new(&gh_path);
     command.args([
         "api",
@@ -160,10 +199,34 @@ pub(crate) fn resolve_gh() -> Option<PathBuf> {
 
 /// Pure parse of `gh auth status`'s combined stdout+stderr text into
 /// (login, protocol). Returns (None, None) when not authenticated.
+/// With several accounts signed in, the active one is reported (else the
+/// first listed); the protocol is normalised to `https` or `ssh`.
 pub(crate) fn parse_auth_status(text: &str) -> (Option<String>, Option<String>) {
+    // Each account's block starts at its "Logged in to <host> account <login>" line.
+    let mut blocks: Vec<Vec<&str>> = Vec::new();
+    for line in text.lines() {
+        if line.contains("account ") {
+            blocks.push(vec![line]);
+        } else if let Some(block) = blocks.last_mut() {
+            block.push(line);
+        }
+    }
+    let chosen = blocks
+        .iter()
+        .find(|block| block.iter().any(|line| line.contains("Active account: true")))
+        .or_else(|| blocks.first());
+    let (login, protocol) = match chosen {
+        Some(block) => parse_auth_block(block.iter().copied()),
+        None => parse_auth_block(text.lines()),
+    };
+    let protocol = protocol.map(|value| Protocol::from_setting(Some(value.as_str())).as_str().to_string());
+    (login, protocol)
+}
+
+fn parse_auth_block<'a>(lines: impl Iterator<Item = &'a str>) -> (Option<String>, Option<String>) {
     let mut login = None;
     let mut protocol = None;
-    for raw_line in text.lines() {
+    for raw_line in lines {
         let line = raw_line.trim();
         if login.is_none() {
             if let Some(idx) = line.find("account ") {
@@ -282,6 +345,60 @@ mod tests {
         let (login, protocol) = parse_auth_status(text);
         assert_eq!(login.as_deref(), Some("octocat"));
         assert_eq!(protocol.as_deref(), Some("ssh"));
+    }
+
+    #[test]
+    fn the_active_account_wins_over_the_first_listed() {
+        let text = "github.com\n  \u{2713} Logged in to github.com account first-user (keyring)\n  - Active account: false\n  - Git operations protocol: https\n  - Token: gho_***\n\n  \u{2713} Logged in to github.com account second-user (keyring)\n  - Active account: true\n  - Git operations protocol: ssh\n  - Token: gho_***\n";
+        let (login, protocol) = parse_auth_status(text);
+        assert_eq!(login.as_deref(), Some("second-user"));
+        assert_eq!(protocol.as_deref(), Some("ssh"));
+
+        // Without an active marker, the first listed account is used.
+        let unmarked = "  \u{2713} Logged in to github.com account first-user (keyring)\n  - Git operations protocol: ssh\n  \u{2713} Logged in to github.com account second-user (keyring)\n  - Git operations protocol: https\n";
+        let (login, protocol) = parse_auth_status(unmarked);
+        assert_eq!(login.as_deref(), Some("first-user"));
+        assert_eq!(protocol.as_deref(), Some("ssh"));
+    }
+
+    #[test]
+    fn an_unknown_protocol_falls_back_to_https() {
+        let text = "  \u{2713} Logged in to github.com account octocat (keyring)\n  - Git operations protocol: carrier-pigeon\n";
+        let (_, protocol) = parse_auth_status(text);
+        assert_eq!(protocol.as_deref(), Some("https"));
+    }
+
+    #[test]
+    fn gh_status_json_is_unchanged_for_each_state() {
+        let json = |auth: GhAuth| serde_json::to_value(GhStatus::from(auth)).unwrap();
+        assert_eq!(
+            json(GhAuth::NotInstalled),
+            serde_json::json!({
+                "installed": false, "authenticated": false, "login": null, "host": "github.com",
+                "protocol": "https", "message": "GitHub CLI not found; install with `brew install gh`."
+            })
+        );
+        assert_eq!(
+            json(GhAuth::SignedOut { detail: String::new() }),
+            serde_json::json!({
+                "installed": true, "authenticated": false, "login": null, "host": "github.com",
+                "protocol": "https", "message": "Run `gh auth login` in a terminal."
+            })
+        );
+        assert_eq!(
+            json(GhAuth::SignedOut { detail: "token expired".to_string() }),
+            serde_json::json!({
+                "installed": true, "authenticated": false, "login": null, "host": "github.com",
+                "protocol": "https", "message": "token expired\nRun `gh auth login` in a terminal."
+            })
+        );
+        assert_eq!(
+            json(GhAuth::SignedIn { login: Some("octocat".to_string()), protocol: Protocol::Ssh }),
+            serde_json::json!({
+                "installed": true, "authenticated": true, "login": "octocat", "host": "github.com",
+                "protocol": "ssh", "message": null
+            })
+        );
     }
 
     #[test]

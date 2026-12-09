@@ -34,6 +34,37 @@ pub struct RebaseStep {
     pub message: Option<String>,
 }
 
+/// A step's action, parsed once from the wire string so every consumer
+/// shares one definition of what is supported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepAction<'a> {
+    Pick,
+    /// The new message (validated non-blank).
+    Reword(&'a str),
+    /// A replacement message for the combined commit, if one was given.
+    Squash(Option<&'a str>),
+    Fixup,
+    Drop,
+}
+
+impl RebaseStep {
+    fn parsed(&self) -> Result<StepAction<'_>, String> {
+        match self.action.as_str() {
+            "pick" => Ok(StepAction::Pick),
+            "reword" => match self.message.as_deref().filter(|message| !message.trim().is_empty()) {
+                Some(message) => Ok(StepAction::Reword(message)),
+                None => Err(format!("reword for commit {} needs a message", self.hash)),
+            },
+            "squash" => Ok(StepAction::Squash(
+                self.message.as_deref().filter(|message| !message.trim().is_empty()),
+            )),
+            "fixup" => Ok(StepAction::Fixup),
+            "drop" => Ok(StepAction::Drop),
+            other => Err(format!("unsupported rebase action: {other}")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RebasePlan {
@@ -69,12 +100,6 @@ fn worktree_git_dir(root: &Path) -> Result<PathBuf, String> {
     git(root, &["rev-parse", "--absolute-git-dir"]).map(PathBuf::from)
 }
 
-fn rebase_or_merge_in_progress(git_dir: &Path) -> bool {
-    git_dir.join("MERGE_HEAD").exists()
-        || git_dir.join("rebase-merge").exists()
-        || git_dir.join("rebase-apply").exists()
-}
-
 pub(crate) fn rebase_plan(root: &Path, base: Option<&str>) -> Result<RebasePlan, String> {
     let base = match base {
         Some(value) if !value.trim().is_empty() => value.to_string(),
@@ -106,7 +131,7 @@ pub(crate) fn rebase_plan(root: &Path, base: Option<&str>) -> Result<RebasePlan,
     let clean = status.trim().is_empty();
 
     let git_dir = worktree_git_dir(root)?;
-    let in_progress = rebase_or_merge_in_progress(&git_dir);
+    let in_progress = operation::detect(&git_dir).is_some();
 
     let current_branch = git_optional(root, &["branch", "--show-current"])?;
     let upstream = match current_branch.as_deref() {
@@ -129,8 +154,14 @@ pub(crate) fn interactive_rebase(root: &Path, base: &str, steps: &[RebaseStep]) 
     validate_ref_arg(base)?;
 
     let git_dir = worktree_git_dir(root)?;
-    if rebase_or_merge_in_progress(&git_dir) {
-        return Err("a rebase or merge is already in progress".to_string());
+    if let Some(paused) = operation::detect(&git_dir) {
+        return Err(match paused {
+            operation::Operation::Merge | operation::Operation::Rebase => "a rebase or merge is already in progress",
+            operation::Operation::CherryPick => "a cherry-pick is already in progress",
+            operation::Operation::Revert => "a revert is already in progress",
+            operation::Operation::Am => "a patch apply is already in progress",
+        }
+        .to_string());
     }
 
     let status = git(root, &["status", "--porcelain"])?;
@@ -164,6 +195,7 @@ pub(crate) fn interactive_rebase(root: &Path, base: &str, steps: &[RebaseStep]) 
 
     let script_path = msg_dir.join("sequence-editor.sh");
     fs::write(&script_path, "#!/bin/sh\ncp \"$KGIT_REBASE_TODO\" \"$1\"\n").map_err(|err| err.to_string())?;
+    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).map_err(|err| err.to_string())?;
@@ -210,22 +242,14 @@ pub(crate) fn validate_steps(steps: &[RebaseStep], expected: &[String]) -> Resul
         if !seen.insert(step.hash.as_str()) {
             return Err(format!("commit {} appears more than once in the rebase plan", step.hash));
         }
-        match step.action.as_str() {
-            "pick" | "squash" | "fixup" | "drop" => {}
-            "reword" => {
-                if step.message.as_deref().map(str::trim).unwrap_or("").is_empty() {
-                    return Err(format!("reword for commit {} needs a message", step.hash));
-                }
-            }
-            other => return Err(format!("unsupported rebase action: {other}")),
-        }
+        step.parsed()?;
     }
     if seen.len() != expected_set.len() {
         return Err("rebase plan is missing one or more commits (drops must be explicit)".to_string());
     }
 
-    if let Some(first_live) = steps.iter().find(|step| step.action != "drop") {
-        if matches!(first_live.action.as_str(), "squash" | "fixup") {
+    if let Some(first_live) = steps.iter().find(|step| !matches!(step.parsed(), Ok(StepAction::Drop))) {
+        if matches!(first_live.parsed()?, StepAction::Squash(_) | StepAction::Fixup) {
             return Err(
                 "the first commit in a rebase can't be squashed or fixed up — there is nothing before it to fold into"
                     .to_string(),
@@ -249,33 +273,93 @@ fn write_step_message(msg_dir: &Path, index: usize, message: &str) -> Result<Pat
 pub(crate) fn build_todo(steps: &[RebaseStep], msg_dir: &Path) -> Result<String, String> {
     let mut todo = String::new();
     for (index, step) in steps.iter().enumerate() {
-        match step.action.as_str() {
-            "drop" => todo.push_str(&format!("drop {}\n", step.hash)),
-            "pick" => todo.push_str(&format!("pick {}\n", step.hash)),
-            "fixup" => todo.push_str(&format!("fixup {}\n", step.hash)),
-            "squash" => {
+        match step.parsed()? {
+            StepAction::Drop => todo.push_str(&format!("drop {}\n", step.hash)),
+            StepAction::Pick => todo.push_str(&format!("pick {}\n", step.hash)),
+            StepAction::Fixup => todo.push_str(&format!("fixup {}\n", step.hash)),
+            StepAction::Squash(message) => {
                 todo.push_str(&format!("squash {}\n", step.hash));
-                if let Some(message) = step.message.as_deref().filter(|value| !value.trim().is_empty()) {
+                if let Some(message) = message {
                     let msg_path = write_step_message(msg_dir, index, message)?;
-                    todo.push_str(&format!(
-                        "exec git commit --amend -F {}\n",
-                        shell_single_quote(&msg_path.to_string_lossy())
-                    ));
+                    todo.push_str(&amend_exec_line(&msg_path));
+                    todo.push('\n');
                 }
             }
-            "reword" => {
-                let message = step.message.as_deref().unwrap_or_default();
+            StepAction::Reword(message) => {
                 todo.push_str(&format!("pick {}\n", step.hash));
                 let msg_path = write_step_message(msg_dir, index, message)?;
-                todo.push_str(&format!(
-                    "exec git commit --amend -F {}\n",
-                    shell_single_quote(&msg_path.to_string_lossy())
-                ));
+                todo.push_str(&amend_exec_line(&msg_path));
+                todo.push('\n');
             }
-            other => return Err(format!("unsupported rebase action: {other}")),
         }
     }
     Ok(todo)
+}
+
+/// The command kGit's own todo uses to apply a reword or a squash's custom
+/// message to the commit the preceding step just made.
+const AMEND_EXEC_PREFIX: &str = "exec git commit --amend -F ";
+
+/// The todo line (without its newline) that amends HEAD with the message in
+/// `msg_path`. The one definition `build_todo` writes and
+/// `is_amend_exec_line` recognises, so the two cannot drift.
+pub(crate) fn amend_exec_line(msg_path: &Path) -> String {
+    format!("{AMEND_EXEC_PREFIX}{}", shell_single_quote(&msg_path.to_string_lossy()))
+}
+
+/// Whether `line` is exactly one of kGit's own amend lines for a message file
+/// `<msg_dir>/<n>.msg`, as opposed to any `exec` a user may have added.
+pub(crate) fn is_amend_exec_line(line: &str, msg_dir: &Path) -> bool {
+    let line = line.trim();
+    let Some(quoted) = line.strip_prefix(AMEND_EXEC_PREFIX) else {
+        return false;
+    };
+    let Some(index) = quoted
+        .strip_suffix(".msg'")
+        .and_then(|rest| rest.rsplit_once(std::path::MAIN_SEPARATOR))
+        .map(|(_, index)| index)
+    else {
+        return false;
+    };
+    !index.is_empty()
+        && index.bytes().all(|byte| byte.is_ascii_digit())
+        && amend_exec_line(&msg_dir.join(format!("{index}.msg"))) == line
+}
+
+/// Before `git rebase --skip`: if the next command in the paused rebase's
+/// todo is kGit's amend for the step being skipped, remove it. Otherwise git
+/// would run it after dropping that step and amend whatever HEAD is then —
+/// rewording the previous commit, or the base itself when the skipped step
+/// was the first. Anything else in the todo, user `exec` lines included, is
+/// left alone.
+pub(crate) fn drop_amend_for_skipped_step(root: &Path) -> Result<(), String> {
+    let git_dir = worktree_git_dir(root)?;
+    let todo_path = git_dir.join("rebase-merge").join("git-rebase-todo");
+    let Ok(todo) = fs::read_to_string(&todo_path) else {
+        return Ok(());
+    };
+    match without_leading_amend_exec(&todo, &git_dir.join("kgit-rebase")) {
+        Some(pruned) => fs::write(&todo_path, pruned).map_err(|err| err.to_string()),
+        None => Ok(()),
+    }
+}
+
+/// `todo` with its first command removed, if that command (ignoring blank
+/// lines and `#` comments) is one of kGit's amend lines. Pure.
+fn without_leading_amend_exec(todo: &str, msg_dir: &Path) -> Option<String> {
+    let mut offset = 0;
+    for line in todo.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            offset += line.len();
+            continue;
+        }
+        if !is_amend_exec_line(trimmed, msg_dir) {
+            return None;
+        }
+        return Some(format!("{}{}", &todo[..offset], &todo[offset + line.len()..]));
+    }
+    None
 }
 
 /// POSIX single-quote escaping: close the quote, emit an escaped quote,
@@ -657,6 +741,135 @@ mod tests {
         assert!(result.ok, "rebase --continue failed: {}", result.stderr);
         assert!(!repository_state(repo.path()).unwrap().rebasing);
         assert_eq!(head_subject(repo.path()), "more feature work");
+    }
+
+    // ---- rebaseSkip must not run the skipped step's amend on another commit ----
+
+    #[test]
+    fn amend_exec_lines_from_build_todo_are_recognised_and_others_are_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let steps = vec![step("pick", "aaa111", None), step("reword", "bbb222", Some("new"))];
+        let todo = build_todo(&steps, dir.path()).unwrap();
+        let exec = todo.lines().nth(2).unwrap();
+        assert!(is_amend_exec_line(exec, dir.path()));
+        assert!(is_amend_exec_line(&format!("  {exec}  "), dir.path()));
+
+        let other = tempfile::tempdir().unwrap();
+        assert!(!is_amend_exec_line(exec, other.path()), "a message file elsewhere is not ours");
+        assert!(!is_amend_exec_line("exec make test", dir.path()));
+        assert!(!is_amend_exec_line("pick aaa111", dir.path()));
+        let not_numbered = amend_exec_line(&dir.path().join("notes.msg"));
+        assert!(!is_amend_exec_line(&not_numbered, dir.path()));
+        let with_extra = format!("{exec} && echo hi");
+        assert!(!is_amend_exec_line(&with_extra, dir.path()));
+    }
+
+    #[test]
+    fn without_leading_amend_exec_removes_only_a_leading_kgit_amend() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = amend_exec_line(&dir.path().join("3.msg"));
+
+        let todo = format!("\n# comment\n{ours}\npick ccc333\n{ours}\n");
+        assert_eq!(
+            without_leading_amend_exec(&todo, dir.path()).as_deref(),
+            Some(format!("\n# comment\npick ccc333\n{ours}\n").as_str())
+        );
+        assert_eq!(without_leading_amend_exec(&format!("{ours}"), dir.path()).as_deref(), Some(""));
+
+        // A user exec, or our amend only later in the todo, is left alone.
+        assert!(without_leading_amend_exec("exec make test\npick ccc333\n", dir.path()).is_none());
+        assert!(without_leading_amend_exec(&format!("pick ccc333\n{ours}\n"), dir.path()).is_none());
+        assert!(without_leading_amend_exec("# only comments\n", dir.path()).is_none());
+    }
+
+    /// `main` and `feature` both change `file.txt` after `base`; `feature`
+    /// carries `commits` (subject, file, content) in order, oldest first.
+    /// Returns the repo and feature's commit hashes, oldest first.
+    fn diverged_feature(commits: &[(&str, &str, &str)]) -> (TempRepo, Vec<String>) {
+        let repo = TempRepo::new();
+        write_file(repo.path(), "file.txt", "base\n");
+        commit_all(repo.path(), "base");
+        run(repo.path(), &["checkout", "-b", "feature"]);
+        for (subject, file, content) in commits {
+            write_file(repo.path(), file, content);
+            commit_all(repo.path(), subject);
+        }
+        run(repo.path(), &["checkout", "main"]);
+        write_file(repo.path(), "file.txt", "main change\n");
+        commit_all(repo.path(), "main work");
+        run(repo.path(), &["checkout", "feature"]);
+        let hashes = git(repo.path(), &["rev-list", "--reverse", "main..HEAD"])
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        (repo, hashes)
+    }
+
+    fn subjects(root: &Path) -> Vec<String> {
+        git(root, &["log", "--format=%s"]).unwrap().lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn rebase_skip_of_a_conflicting_reword_leaves_the_previous_commit_alone() {
+        let (repo, hashes) = diverged_feature(&[
+            ("A", "a.txt", "a\n"),
+            ("B", "file.txt", "feature change\n"),
+            ("C", "c.txt", "c\n"),
+        ]);
+        let steps = vec![
+            step("pick", &hashes[0], None),
+            step("reword", &hashes[1], Some("B reworded")),
+            step("pick", &hashes[2], None),
+        ];
+        let result = interactive_rebase(repo.path(), "main", &steps).unwrap();
+        assert!(!result.ok, "B must conflict");
+        assert!(repository_state(repo.path()).unwrap().rebasing);
+
+        ok_action(repo.path(), &act("rebaseSkip"));
+
+        assert!(!repository_state(repo.path()).unwrap().rebasing);
+        assert_eq!(subjects(repo.path()), vec!["C", "A", "main work", "base"]);
+        assert!(repo.path().join("c.txt").exists());
+        assert_eq!(fs::read_to_string(repo.path().join("file.txt")).unwrap(), "main change\n");
+    }
+
+    #[test]
+    fn rebase_skip_of_a_conflicting_first_step_reword_leaves_the_base_alone() {
+        let (repo, hashes) = diverged_feature(&[("B", "file.txt", "feature change\n"), ("C", "c.txt", "c\n")]);
+        let base_before = git(repo.path(), &["rev-parse", "main"]).unwrap();
+        let steps = vec![step("reword", &hashes[0], Some("B reworded")), step("pick", &hashes[1], None)];
+        let result = interactive_rebase(repo.path(), "main", &steps).unwrap();
+        assert!(!result.ok, "B must conflict");
+
+        ok_action(repo.path(), &act("rebaseSkip"));
+
+        assert!(!repository_state(repo.path()).unwrap().rebasing);
+        assert_eq!(subjects(repo.path()), vec!["C", "main work", "base"]);
+        assert_eq!(git(repo.path(), &["rev-parse", "HEAD~1"]).unwrap(), base_before);
+        assert_eq!(git(repo.path(), &["rev-parse", "main"]).unwrap(), base_before);
+    }
+
+    #[test]
+    fn rebase_skip_of_a_conflicting_squash_with_message_keeps_the_target_message() {
+        let (repo, hashes) = diverged_feature(&[
+            ("A", "a.txt", "a\n"),
+            ("B", "file.txt", "feature change\n"),
+            ("C", "c.txt", "c\n"),
+        ]);
+        let steps = vec![
+            step("pick", &hashes[0], None),
+            step("squash", &hashes[1], Some("combined A and B")),
+            step("pick", &hashes[2], None),
+        ];
+        let result = interactive_rebase(repo.path(), "main", &steps).unwrap();
+        assert!(!result.ok, "B must conflict");
+
+        ok_action(repo.path(), &act("rebaseSkip"));
+
+        assert!(!repository_state(repo.path()).unwrap().rebasing);
+        assert_eq!(subjects(repo.path()), vec!["C", "A", "main work", "base"]);
+        assert_eq!(git(repo.path(), &["log", "-1", "--format=%B", "HEAD~1"]).unwrap().trim(), "A");
     }
 
     // ---- the linked-worktree trap ----
